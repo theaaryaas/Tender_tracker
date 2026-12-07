@@ -332,3 +332,46 @@ def test_bulk_delete_crm_records_permissions(auth_admin, db_session):
         db_session.query(CRMRecord).filter(CRMRecord.id.in_([r1.id, r2.id])).delete(synchronize_session=False)
         db_session.query(User).filter(User.id == exec_user.id).delete(synchronize_session=False)
         db_session.commit()
+
+
+def test_pick_tender_with_deep_analysis_as_executive(auth_admin, db_session):
+    """Verifies an executive can pick a tender that has deep_analysis populated without NameError."""
+    from backend.models.tender import Tender
+
+    exec_user = User(
+        username="pick_exec",
+        email="pick_exec@bitvivid.com",
+        hashed_password="dummy",
+        role="executive",
+        permissions=["can_export"],
+        is_active=True
+    )
+    tender = Tender(
+        tender_id="TEST/PICK/DEEP/480",
+        portal="GeM",
+        site_key="gem",
+        title="Integrated Security System",
+        organisation="Test Dept",
+        closing_date="2026-12-31 17:00:00",
+        deep_analysis={"summary": "Contact buyer@testdept.gov.in or 9876543210"},
+        status="New"
+    )
+    db_session.add_all([exec_user, tender])
+    db_session.commit()
+    db_session.refresh(exec_user)
+    db_session.refresh(tender)
+
+    try:
+        app.dependency_overrides[AuthService.get_current_user] = lambda: exec_user
+        resp = client.post(f"/api/v1/crm-records/pick/{tender.id}")
+        assert resp.status_code == 201, f"Pick failed: {resp.text}"
+        data = resp.json()
+        assert data["tender_id"] == tender.id
+        assert data["client_email"] == "buyer@testdept.gov.in"
+        assert data["client_phone"] == "9876543210"
+    finally:
+        app.dependency_overrides[AuthService.get_current_user] = lambda: auth_admin
+        db_session.query(CRMRecord).filter(CRMRecord.tender_id == tender.id).delete(synchronize_session=False)
+        db_session.query(Tender).filter(Tender.id == tender.id).delete(synchronize_session=False)
+        db_session.query(User).filter(User.id == exec_user.id).delete(synchronize_session=False)
+        db_session.commit()
