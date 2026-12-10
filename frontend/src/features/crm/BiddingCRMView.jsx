@@ -28,7 +28,9 @@ import {
   AlertCircle,
   Clock,
   History,
-  Linkedin
+  Linkedin,
+  ChevronLeft,
+  ChevronRight
 } from 'lucide-react';
 
 export const BiddingCRMView = () => {
@@ -37,11 +39,15 @@ export const BiddingCRMView = () => {
 
   const [records, setRecords] = useState([]);
   const [total, setTotal] = useState(0);
+  const [page, setPage] = useState(1);
+  const [limit, setLimit] = useState(25);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
   const [leadStatusFilter, setLeadStatusFilter] = useState(''); // '' | 'Hot' | 'Warm' | 'Cold'
   const [biddingStatusFilter, setBiddingStatusFilter] = useState(''); // '' | 'Reviewing' | 'Bidding' | 'Bidded' | 'Rejected'
   const [myRecordsOnly, setMyRecordsOnly] = useState(false);
+  const [dateFrom, setDateFrom] = useState('');
+  const [dateTo, setDateTo] = useState('');
   const [selectedIds, setSelectedIds] = useState([]);
   const [isExporting, setIsExporting] = useState(false);
   const [isBulkDeleting, setIsBulkDeleting] = useState(false);
@@ -80,11 +86,14 @@ export const BiddingCRMView = () => {
     try {
       setLoading(true);
       const res = await crmApi.getRecords({
+        page,
+        limit,
         search: search.trim() || undefined,
         lead_status: leadStatusFilter || undefined,
         bidding_status: biddingStatusFilter || undefined,
         my_records: myRecordsOnly,
-        limit: 100
+        date_from: dateFrom || undefined,
+        date_to: dateTo || undefined
       });
       setRecords(res.data.items || []);
       setTotal(res.data.total || 0);
@@ -98,7 +107,38 @@ export const BiddingCRMView = () => {
 
   useEffect(() => {
     fetchRecords();
-  }, [search, leadStatusFilter, biddingStatusFilter, myRecordsOnly]);
+  }, [search, leadStatusFilter, biddingStatusFilter, myRecordsOnly, dateFrom, dateTo, page, limit]);
+
+  const totalPages = Math.max(1, Math.ceil(total / limit));
+
+  const formatLocalDate = (d) => {
+    const year = d.getFullYear();
+    const month = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${year}-${month}-${day}`;
+  };
+
+  const applyDatePreset = (preset) => {
+    const today = new Date();
+    const todayStr = formatLocalDate(today);
+    if (preset === 'today') {
+      setDateFrom(todayStr);
+      setDateTo(todayStr);
+    } else if (preset === '7d') {
+      const start = new Date(today);
+      start.setDate(start.getDate() - 6);
+      setDateFrom(formatLocalDate(start));
+      setDateTo(todayStr);
+    } else if (preset === 'month') {
+      const start = new Date(today.getFullYear(), today.getMonth(), 1);
+      setDateFrom(formatLocalDate(start));
+      setDateTo(todayStr);
+    } else {
+      setDateFrom('');
+      setDateTo('');
+    }
+    setPage(1);
+  };
 
   // Format Date-Time helper
   const formatDateTime = (dateStr) => {
@@ -300,7 +340,9 @@ export const BiddingCRMView = () => {
         search: search.trim() || undefined,
         lead_status: leadStatusFilter || undefined,
         bidding_status: biddingStatusFilter || undefined,
-        my_records: myRecordsOnly
+        my_records: myRecordsOnly,
+        date_from: dateFrom || undefined,
+        date_to: dateTo || undefined
       });
       const blob = new Blob([res.data], { type: 'text/csv;charset=utf-8;' });
       const url = window.URL.createObjectURL(blob);
@@ -441,91 +483,171 @@ export const BiddingCRMView = () => {
       </div>
 
       {/* 2. FILTER & SEARCH BAR */}
-      <div className="bg-white p-4 rounded-xl border border-[#E2DEEC] shadow-xs flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-        <div className="relative flex-1 max-w-md">
-          <Search className="w-4 h-4 text-[#8C82A0] absolute left-3 top-1/2 -translate-y-1/2" />
-          <input
-            type="text"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="Search company, client, remarks, or tender ID..."
-            className="w-full bg-[#FAF9FD] border border-[#E2DEEC] text-xs rounded-lg pl-9 pr-3 py-2 outline-none focus:border-[#6B46C1] focus:bg-white text-[#1E182B] placeholder:text-[#8C82A0]"
-          />
+      <div className="bg-white p-4 rounded-xl border border-[#E2DEEC] shadow-xs space-y-3">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <div className="relative flex-1 max-w-md">
+            <Search className="w-4 h-4 text-[#8C82A0] absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={search}
+              onChange={(e) => {
+                setSearch(e.target.value);
+                setPage(1);
+              }}
+              placeholder="Search company, client, remarks, or tender ID..."
+              className="w-full bg-[#FAF9FD] border border-[#E2DEEC] text-xs rounded-lg pl-9 pr-3 py-2 outline-none focus:border-[#6B46C1] focus:bg-white text-[#1E182B] placeholder:text-[#8C82A0]"
+            />
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {/* Status Filter */}
+            <div className="flex bg-[#FAF9FD] p-1 border border-[#E2DEEC] rounded-lg text-xs font-semibold">
+              <button
+                onClick={() => { setLeadStatusFilter(''); setPage(1); }}
+                className={`px-3 py-1 rounded-md transition ${!leadStatusFilter ? 'bg-white shadow-xs text-[#6B46C1] font-bold' : 'text-[#584E6B]'}`}
+              >
+                All Status
+              </button>
+              <button
+                onClick={() => { setLeadStatusFilter('Hot'); setPage(1); }}
+                className={`px-2.5 py-1 rounded-md transition flex items-center space-x-1 ${leadStatusFilter === 'Hot' ? 'bg-[#FFF0F0] text-[#DC2626] font-bold shadow-xs' : 'text-[#584E6B]'}`}
+              >
+                <Flame className="w-3.5 h-3.5 text-[#DC2626]" />
+                <span>Hot</span>
+              </button>
+              <button
+                onClick={() => { setLeadStatusFilter('Warm'); setPage(1); }}
+                className={`px-2.5 py-1 rounded-md transition flex items-center space-x-1 ${leadStatusFilter === 'Warm' ? 'bg-[#FFF2E5] text-[#EA580C] font-bold shadow-xs' : 'text-[#584E6B]'}`}
+              >
+                <Flame className="w-3.5 h-3.5 text-[#EA580C]" />
+                <span>Warm</span>
+              </button>
+              <button
+                onClick={() => { setLeadStatusFilter('Cold'); setPage(1); }}
+                className={`px-2.5 py-1 rounded-md transition flex items-center space-x-1 ${leadStatusFilter === 'Cold' ? 'bg-[#EDF8FD] text-[#0284C7] font-bold shadow-xs' : 'text-[#584E6B]'}`}
+              >
+                <Snowflake className="w-3.5 h-3.5 text-[#0284C7]" />
+                <span>Cold</span>
+              </button>
+            </div>
+
+            {/* Bidding Stage Filter */}
+            <div className="flex bg-[#FAF9FD] p-1 border border-[#E2DEEC] rounded-lg text-xs font-semibold">
+              <button
+                onClick={() => { setBiddingStatusFilter(''); setPage(1); }}
+                className={`px-3 py-1 rounded-md transition ${!biddingStatusFilter ? 'bg-white shadow-xs text-[#6B46C1] font-bold' : 'text-[#584E6B]'}`}
+              >
+                All Stages
+              </button>
+              <button
+                onClick={() => { setBiddingStatusFilter('Reviewing'); setPage(1); }}
+                className={`px-2.5 py-1 rounded-md transition ${biddingStatusFilter === 'Reviewing' ? 'bg-[#FEF3C7] text-[#B45309] font-bold shadow-xs' : 'text-[#584E6B]'}`}
+              >
+                Reviewing
+              </button>
+              <button
+                onClick={() => { setBiddingStatusFilter('Bidding'); setPage(1); }}
+                className={`px-2.5 py-1 rounded-md transition ${biddingStatusFilter === 'Bidding' ? 'bg-[#E0E7FF] text-[#4338CA] font-bold shadow-xs' : 'text-[#584E6B]'}`}
+              >
+                Bidding
+              </button>
+              <button
+                onClick={() => { setBiddingStatusFilter('Bidded'); setPage(1); }}
+                className={`px-2.5 py-1 rounded-md transition ${biddingStatusFilter === 'Bidded' ? 'bg-[#D1FAE5] text-[#065F46] font-bold shadow-xs' : 'text-[#584E6B]'}`}
+              >
+                Bidded
+              </button>
+              <button
+                onClick={() => { setBiddingStatusFilter('Rejected'); setPage(1); }}
+                className={`px-2.5 py-1 rounded-md transition ${biddingStatusFilter === 'Rejected' ? 'bg-[#FFE4E6] text-[#BE123C] font-bold shadow-xs' : 'text-[#584E6B]'}`}
+              >
+                Rejected
+              </button>
+            </div>
+
+            {/* My Records Toggle */}
+            <button
+              onClick={() => { setMyRecordsOnly(!myRecordsOnly); setPage(1); }}
+              className={`px-3 py-1.5 text-xs font-semibold rounded-lg border transition ${myRecordsOnly ? 'bg-[#6B46C1] text-white border-[#6B46C1]' : 'bg-[#FAF9FD] text-[#584E6B] border-[#E2DEEC] hover:bg-white'}`}
+            >
+              My Bids Only
+            </button>
+          </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          {/* Status Filter */}
-          <div className="flex bg-[#FAF9FD] p-1 border border-[#E2DEEC] rounded-lg text-xs font-semibold">
-            <button
-              onClick={() => setLeadStatusFilter('')}
-              className={`px-3 py-1 rounded-md transition ${!leadStatusFilter ? 'bg-white shadow-xs text-[#6B46C1] font-bold' : 'text-[#584E6B]'}`}
-            >
-              All Status
-            </button>
-            <button
-              onClick={() => setLeadStatusFilter('Hot')}
-              className={`px-2.5 py-1 rounded-md transition flex items-center space-x-1 ${leadStatusFilter === 'Hot' ? 'bg-[#FFF0F0] text-[#DC2626] font-bold shadow-xs' : 'text-[#584E6B]'}`}
-            >
-              <Flame className="w-3.5 h-3.5 text-[#DC2626]" />
-              <span>Hot</span>
-            </button>
-            <button
-              onClick={() => setLeadStatusFilter('Warm')}
-              className={`px-2.5 py-1 rounded-md transition flex items-center space-x-1 ${leadStatusFilter === 'Warm' ? 'bg-[#FFF2E5] text-[#EA580C] font-bold shadow-xs' : 'text-[#584E6B]'}`}
-            >
-              <Flame className="w-3.5 h-3.5 text-[#EA580C]" />
-              <span>Warm</span>
-            </button>
-            <button
-              onClick={() => setLeadStatusFilter('Cold')}
-              className={`px-2.5 py-1 rounded-md transition flex items-center space-x-1 ${leadStatusFilter === 'Cold' ? 'bg-[#EDF8FD] text-[#0284C7] font-bold shadow-xs' : 'text-[#584E6B]'}`}
-            >
-              <Snowflake className="w-3.5 h-3.5 text-[#0284C7]" />
-              <span>Cold</span>
-            </button>
-          </div>
+        {/* Date / Date-Range Filter Row */}
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#F0EDF6]">
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <span className="inline-flex items-center space-x-1.5 text-[#584E6B] font-semibold">
+              <Calendar className="w-3.5 h-3.5 text-[#6B46C1]" />
+              <span>Date Entered:</span>
+            </span>
 
-          {/* Bidding Stage Filter */}
-          <div className="flex bg-[#FAF9FD] p-1 border border-[#E2DEEC] rounded-lg text-xs font-semibold">
-            <button
-              onClick={() => setBiddingStatusFilter('')}
-              className={`px-3 py-1 rounded-md transition ${!biddingStatusFilter ? 'bg-white shadow-xs text-[#6B46C1] font-bold' : 'text-[#584E6B]'}`}
-            >
-              All Stages
-            </button>
-            <button
-              onClick={() => setBiddingStatusFilter('Reviewing')}
-              className={`px-2.5 py-1 rounded-md transition ${biddingStatusFilter === 'Reviewing' ? 'bg-[#FEF3C7] text-[#B45309] font-bold shadow-xs' : 'text-[#584E6B]'}`}
-            >
-              Reviewing
-            </button>
-            <button
-              onClick={() => setBiddingStatusFilter('Bidding')}
-              className={`px-2.5 py-1 rounded-md transition ${biddingStatusFilter === 'Bidding' ? 'bg-[#E0E7FF] text-[#4338CA] font-bold shadow-xs' : 'text-[#584E6B]'}`}
-            >
-              Bidding
-            </button>
-            <button
-              onClick={() => setBiddingStatusFilter('Bidded')}
-              className={`px-2.5 py-1 rounded-md transition ${biddingStatusFilter === 'Bidded' ? 'bg-[#D1FAE5] text-[#065F46] font-bold shadow-xs' : 'text-[#584E6B]'}`}
-            >
-              Bidded
-            </button>
-            <button
-              onClick={() => setBiddingStatusFilter('Rejected')}
-              className={`px-2.5 py-1 rounded-md transition ${biddingStatusFilter === 'Rejected' ? 'bg-[#FFE4E6] text-[#BE123C] font-bold shadow-xs' : 'text-[#584E6B]'}`}
-            >
-              Rejected
-            </button>
-          </div>
+            <div className="flex items-center space-x-1.5">
+              <label className="text-[11px] text-[#8C82A0] font-medium" htmlFor="crm-date-from">From</label>
+              <input
+                id="crm-date-from"
+                type="date"
+                value={dateFrom}
+                max={dateTo || undefined}
+                onChange={(e) => {
+                  setDateFrom(e.target.value);
+                  setPage(1);
+                }}
+                className="bg-[#FAF9FD] border border-[#E2DEEC] text-xs rounded-lg px-2.5 py-1 outline-none focus:border-[#6B46C1] focus:bg-white text-[#1E182B]"
+              />
+            </div>
 
-          {/* My Records Toggle */}
-          <button
-            onClick={() => setMyRecordsOnly(!myRecordsOnly)}
-            className={`px-3 py-1.5 text-xs font-semibold rounded-lg border transition ${myRecordsOnly ? 'bg-[#6B46C1] text-white border-[#6B46C1]' : 'bg-[#FAF9FD] text-[#584E6B] border-[#E2DEEC] hover:bg-white'}`}
-          >
-            My Bids Only
-          </button>
+            <div className="flex items-center space-x-1.5">
+              <label className="text-[11px] text-[#8C82A0] font-medium" htmlFor="crm-date-to">To</label>
+              <input
+                id="crm-date-to"
+                type="date"
+                value={dateTo}
+                min={dateFrom || undefined}
+                onChange={(e) => {
+                  setDateTo(e.target.value);
+                  setPage(1);
+                }}
+                className="bg-[#FAF9FD] border border-[#E2DEEC] text-xs rounded-lg px-2.5 py-1 outline-none focus:border-[#6B46C1] focus:bg-white text-[#1E182B]"
+              />
+            </div>
+
+            <div className="flex items-center space-x-1 bg-[#FAF9FD] p-1 border border-[#E2DEEC] rounded-lg text-[11px] font-semibold">
+              <button
+                type="button"
+                onClick={() => applyDatePreset('today')}
+                className="px-2 py-0.5 rounded text-[#584E6B] hover:bg-white hover:text-[#6B46C1] transition cursor-pointer"
+              >
+                Today
+              </button>
+              <button
+                type="button"
+                onClick={() => applyDatePreset('7d')}
+                className="px-2 py-0.5 rounded text-[#584E6B] hover:bg-white hover:text-[#6B46C1] transition cursor-pointer"
+              >
+                Last 7 Days
+              </button>
+              <button
+                type="button"
+                onClick={() => applyDatePreset('month')}
+                className="px-2 py-0.5 rounded text-[#584E6B] hover:bg-white hover:text-[#6B46C1] transition cursor-pointer"
+              >
+                This Month
+              </button>
+            </div>
+
+            {(dateFrom || dateTo) && (
+              <button
+                type="button"
+                onClick={() => applyDatePreset('clear')}
+                className="inline-flex items-center space-x-1 px-2 py-1 text-[11px] font-semibold text-[#DC2626] bg-[#FFF0F0] hover:bg-[#FFE4E6] rounded-lg transition cursor-pointer"
+              >
+                <X className="w-3 h-3" />
+                <span>Clear Dates</span>
+              </button>
+            )}
+          </div>
         </div>
       </div>
 
@@ -600,13 +722,12 @@ export const BiddingCRMView = () => {
                         <button
                           onClick={() => handleToggleStatus(rec)}
                           title="Click to cycle status: Hot -> Warm -> Cold"
-                          className={`inline-flex items-center space-x-1 px-2.5 py-1 rounded-full font-bold text-[11px] transition cursor-pointer shadow-xs border ${
-                            isHot
+                          className={`inline-flex items-center space-x-1 px-2.5 py-1 rounded-full font-bold text-[11px] transition cursor-pointer shadow-xs border ${isHot
                               ? 'bg-[#FFF0F0] text-[#DC2626] border-[#FECACA] hover:bg-[#FFE2E2]'
                               : isCold
                                 ? 'bg-[#EDF8FD] text-[#0284C7] border-[#BAE6FD] hover:bg-[#E0F2FE]'
                                 : 'bg-[#FFF2E5] text-[#EA580C] border-[#FED7AA] hover:bg-[#FFE4D0]'
-                          }`}
+                            }`}
                         >
                           {isHot ? (
                             <>
@@ -632,15 +753,14 @@ export const BiddingCRMView = () => {
                         <select
                           value={rec.bidding_status || 'Reviewing'}
                           onChange={(e) => handleToggleBiddingStatus(rec, e.target.value)}
-                          className={`text-[11px] font-bold py-1 px-2.5 rounded-full border cursor-pointer outline-none transition shadow-2xs ${
-                            rec.bidding_status === 'Bidded'
+                          className={`text-[11px] font-bold py-1 px-2.5 rounded-full border cursor-pointer outline-none transition shadow-2xs ${rec.bidding_status === 'Bidded'
                               ? 'bg-[#ECFDF5] text-[#047857] border-[#A7F3D0] hover:bg-[#D1FAE5]'
                               : rec.bidding_status === 'Bidding'
                                 ? 'bg-[#EEF2FF] text-[#4338CA] border-[#C7D2FE] hover:bg-[#E0E7FF]'
                                 : rec.bidding_status === 'Rejected'
                                   ? 'bg-[#FFF1F2] text-[#BE123C] border-[#FECDD3] hover:bg-[#FFE4E6]'
                                   : 'bg-[#FFFBEB] text-[#B45309] border-[#FDE68A] hover:bg-[#FEF3C7]'
-                          }`}
+                            }`}
                         >
                           <option value="Reviewing">📋 Reviewing</option>
                           <option value="Bidding">⚡ Bidding</option>
@@ -760,13 +880,12 @@ export const BiddingCRMView = () => {
 
                       {/* Visibility Badge */}
                       <td className="py-3.5 px-4 whitespace-nowrap">
-                        <span className={`inline-flex items-center space-x-1 px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                          rec.visibility === 'me'
+                        <span className={`inline-flex items-center space-x-1 px-2 py-0.5 rounded-full text-[10px] font-bold ${rec.visibility === 'me'
                             ? 'bg-amber-50 text-amber-800 border border-amber-200'
                             : rec.visibility === 'manager'
                               ? 'bg-blue-50 text-blue-800 border border-blue-200'
                               : 'bg-emerald-50 text-emerald-800 border border-emerald-200'
-                        }`}>
+                          }`}>
                           {rec.visibility === 'me' && <Lock className="w-2.5 h-2.5" />}
                           {rec.visibility === 'manager' && <Users className="w-2.5 h-2.5" />}
                           {rec.visibility === 'all' && <Globe className="w-2.5 h-2.5" />}
@@ -813,6 +932,59 @@ export const BiddingCRMView = () => {
                 })}
               </tbody>
             </table>
+          </div>
+        )}
+
+        {/* Pagination Footer */}
+        {!loading && total > 0 && (
+          <div className="px-4 py-3 bg-[#FAF9FD] border-t border-[#E2DEEC] flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-[#584E6B]">
+            <div className="flex items-center space-x-3">
+              <span>
+                Showing <span className="font-bold text-[#1E182B]">{(page - 1) * limit + 1}</span>–
+                <span className="font-bold text-[#1E182B]">{Math.min(page * limit, total)}</span> of{' '}
+                <span className="font-bold text-[#1E182B]">{total}</span> opportunities
+              </span>
+              <div className="flex items-center space-x-1.5">
+                <label htmlFor="crm-page-size" className="text-[11px] text-[#8C82A0]">Rows:</label>
+                <select
+                  id="crm-page-size"
+                  value={limit}
+                  onChange={(e) => {
+                    setLimit(Number(e.target.value));
+                    setPage(1);
+                  }}
+                  className="bg-white border border-[#E2DEEC] rounded-lg px-2 py-1 text-xs font-semibold text-[#1E182B] outline-none focus:border-[#6B46C1]"
+                >
+                  <option value={25}>25</option>
+                  <option value={50}>50</option>
+                  <option value={100}>100</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="flex items-center space-x-2">
+              <button
+                type="button"
+                onClick={() => setPage((p) => Math.max(1, p - 1))}
+                disabled={page <= 1}
+                className="inline-flex items-center space-x-1 px-3 py-1.5 rounded-lg border border-[#E2DEEC] bg-white text-xs font-semibold text-[#1E182B] hover:bg-[#EFEBF8] disabled:opacity-40 disabled:cursor-not-allowed transition cursor-pointer"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" />
+                <span>Previous</span>
+              </button>
+              <span className="px-2 font-semibold text-[#1E182B]">
+                Page {page} of {totalPages}
+              </span>
+              <button
+                type="button"
+                onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                disabled={page >= totalPages}
+                className="inline-flex items-center space-x-1 px-3 py-1.5 rounded-lg border border-[#E2DEEC] bg-white text-xs font-semibold text-[#1E182B] hover:bg-[#EFEBF8] disabled:opacity-40 disabled:cursor-not-allowed transition cursor-pointer"
+              >
+                <span>Next</span>
+                <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
           </div>
         )}
       </div>
@@ -1137,11 +1309,10 @@ export const BiddingCRMView = () => {
 
                 {/* Feedback */}
                 {importFeedback && (
-                  <div className={`p-3 rounded-xl border text-xs flex items-start space-x-2 ${
-                    importFeedback.type === 'success'
+                  <div className={`p-3 rounded-xl border text-xs flex items-start space-x-2 ${importFeedback.type === 'success'
                       ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
                       : 'bg-red-50 border-red-200 text-red-800'
-                  }`}>
+                    }`}>
                     {importFeedback.type === 'success' ? (
                       <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-600" />
                     ) : (

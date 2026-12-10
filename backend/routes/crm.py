@@ -69,7 +69,9 @@ def _build_crm_query(
     lead_status: Optional[str] = None,
     bidding_status: Optional[str] = None,
     my_records: bool = False,
-    search: Optional[str] = None
+    search: Optional[str] = None,
+    date_from: Optional[date] = None,
+    date_to: Optional[date] = None
 ):
     """Builds filtered CRM query respecting role visibility scoping."""
     query = db.query(CRMRecord, User, Tender).outerjoin(User, CRMRecord.user_id == User.id).outerjoin(Tender, CRMRecord.tender_id == Tender.id)
@@ -97,6 +99,10 @@ def _build_crm_query(
         query = query.filter(CRMRecord.lead_status.ilike(lead_status))
     if bidding_status:
         query = query.filter(CRMRecord.bidding_status.ilike(bidding_status))
+    if date_from:
+        query = query.filter(CRMRecord.entered_date >= date_from)
+    if date_to:
+        query = query.filter(CRMRecord.entered_date <= date_to)
     if search:
         search_filter = f"%{search}%"
         query = query.filter(
@@ -138,6 +144,8 @@ def get_crm_records(
     bidding_status: Optional[str] = Query(None, description="Filter by Reviewing, Bidding, Bidded, Rejected"),
     my_records: bool = Query(False, description="Filter only records owned by me"),
     search: Optional[str] = Query(None, description="Search company, client, or remarks"),
+    date_from: Optional[date] = Query(None, description="Filter records with entered_date >= date_from (YYYY-MM-DD)"),
+    date_to: Optional[date] = Query(None, description="Filter records with entered_date <= date_to (YYYY-MM-DD)"),
     db: Session = Depends(get_db),
     current_user: User = Depends(AuthService.get_current_user)
 ):
@@ -147,7 +155,7 @@ def get_crm_records(
     - Manager: sees 'all', 'manager', plus own 'me' records.
     - Executive: sees 'all', plus own 'me' / 'manager' records.
     """
-    query = _build_crm_query(db, current_user, lead_status, bidding_status, my_records, search)
+    query = _build_crm_query(db, current_user, lead_status, bidding_status, my_records, search, date_from, date_to)
     total = query.count()
     offset = (page - 1) * limit
     results = query.order_by(desc(CRMRecord.entered_date), desc(CRMRecord.id)).offset(offset).limit(limit).all()
@@ -168,13 +176,15 @@ def export_crm_csv(
     bidding_status: Optional[str] = Query(None),
     my_records: bool = Query(False),
     search: Optional[str] = Query(None),
+    date_from: Optional[date] = Query(None),
+    date_to: Optional[date] = Query(None),
     db: Session = Depends(get_db),
     current_user: User = Depends(AuthService.get_current_user)
 ):
     """
     Exports filtered CRM records visible to the current user as a downloadable CSV file.
     """
-    query = _build_crm_query(db, current_user, lead_status, bidding_status, my_records, search)
+    query = _build_crm_query(db, current_user, lead_status, bidding_status, my_records, search, date_from, date_to)
     results = query.order_by(desc(CRMRecord.entered_date), desc(CRMRecord.id)).all()
 
     output = io.StringIO()
