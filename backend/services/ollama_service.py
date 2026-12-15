@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import json
 import logging
 import re
@@ -59,18 +60,19 @@ CRITICAL RULES:
 5. Never put QCBS evaluation/scoring marks (e.g. "20 points", "30 marks") into hardware_and_scope_items. Only list real supply/AMC/software deliverables found in the Scope/BOQ.
 6. Only include a document in documents_to_collect or documents_to_prepare if that specific requirement or clause actually appears in THIS tender. Never add generic GeM slot names ("Additional Doc 1/2/3/4", "Certificate (Requested in ATC)").
 7. Check BOTH the Main GeM PDF (Page 1 "Document required from seller" and Buyer Added ATC) AND all attached/linked ATC, Scope of Work, or NDA documents when extracting documents_to_collect, documents_to_prepare, local_office, pre_bid_meeting, site_visit, and scope_summary.
+8. NEVER copy placeholder values. If EMD Required is "No" for all bidders and MSE Relaxation is "No", set relaxations.emd_exempt_mse=false.
 
 Return STRICT JSON matching this exact schema:
 {
-  "executive_summary": "2-3 sentence summary strictly grounded in this tender (scope, buyer/consignee location, value, eligibility, key traps)",
+  "executive_summary": "2-3 sentence summary strictly grounded in this tender (scope, buyer/consignee location, value if disclosed, eligibility, key traps)",
   "verdict_recommendation": "BID_RECOMMENDED | CONDITIONAL_BID | HIGH_RISK_BLOCKER",
-  "fit_score": 65,
+  "fit_score": "integer 0-100 matching verdict_recommendation",
   "verdict_title": "short decision headline",
   "consignee_address": "exact consignee city/state/address from the bid document or null",
   "financials": {
-    "estimated_value": "exact INR amount e.g. ₹ 2,98,000 or null",
-    "emd_amount": "exact INR amount or 'Nil / Exempt (Not Required)' or null",
-    "epbg_summary": "e.g. '5.00% ePBG for 14 Months' or 'Nil / Exempt (Not Required)' or null"
+    "estimated_value": "exact INR amount ONLY if explicitly written in text, else null",
+    "emd_amount": "exact INR amount or 'Nil / Exempt (Not Required)' ONLY if written in text, else null",
+    "epbg_summary": "exact ePBG percentage and duration ONLY if written in text, else null"
   },
   "conflicts_and_traps": ["Only real contradictions/traps explicitly found in THIS tender, else []"],
   "site_visit": {
@@ -150,7 +152,7 @@ Extract ALL deliverables from the provided Scope of Work, Equipment Schedule, Te
 
 RULES:
 1. Extract EVERY real item or software/licence deliverable — if a table lists 10, 24, or 43 numbered rows across Site 1 / Site 2 / Site 3, output EVERY single numbered row as its own object in deliverable_items. NEVER combine or merge multiple numbered items into one row, and NEVER collapse them into generic labels like "Software / Hardware / Consumables".
-2. NEVER include QCBS evaluation criteria or scoring marks (e.g., "20 points", "30 marks") or GeM contract metadata parameters ("Minimum Floor Price", "Option Clause", "Type of Premises") as items.
+2. NEVER include QCBS evaluation criteria or scoring marks (e.g., "20 points", "30 marks"), GeM contract metadata parameters ("Minimum Floor Price", "Option Clause", "Type of Premises"), or legal affidavits / compliance declarations (MAF, MII, Land Border, Non-Blacklisting, Warranty Undertaking, Test Reports) as deliverable_items.
 3. Return STRICT JSON:
 {
   "scope_headline": "short accurate title for the work/AMC/supply/software scope",
@@ -251,17 +253,26 @@ class OllamaService:
         """Strips boilerplate GeM disclaimer/labour walls, deduplicates uploaded blocks, and collapses whitespace."""
         if not text:
             return ""
-        # Deduplicate repeated === DOCUMENT: <name> === sections if same file was attached multiple times
+        # Deduplicate repeated === DOCUMENT: <name> === sections by header AND normalized body hash
+        # (catches identical PDFs attached under multiple filenames like 1797061883.pdf & 1797061887.pdf)
         doc_parts = re.split(r"(?==== DOCUMENT: )", text)
         if len(doc_parts) > 1:
             seen_docs = set()
+            seen_body_hashes = set()
             unique_parts = []
             for part in doc_parts:
-                first_line = part.splitlines()[0].strip() if part.splitlines() else ""
+                lines = part.splitlines()
+                first_line = lines[0].strip() if lines else ""
                 if first_line.startswith("=== DOCUMENT:"):
                     if first_line in seen_docs:
                         continue
+                    body_norm = re.sub(r"\s+", " ", "\n".join(lines[1:])).strip().lower()
+                    body_hash = hashlib.sha1(body_norm.encode("utf-8", "ignore")).hexdigest() if len(body_norm) > 120 else ""
+                    if body_hash and body_hash in seen_body_hashes:
+                        continue
                     seen_docs.add(first_line)
+                    if body_hash:
+                        seen_body_hashes.add(body_hash)
                 unique_parts.append(part)
             text = "\n".join(unique_parts)
 
@@ -609,7 +620,7 @@ class OllamaService:
         if len(combined_scope) < 60:
             return None
 
-        chunks = cls._chunk_text_blocks(combined_scope, chunk_size=9500, max_chunks=4)
+        chunks = cls._chunk_text_blocks(combined_scope, chunk_size=13500, max_chunks=4)
         used_model = cls.resolve_text_model()
 
         merged_items: List[Dict[str, Any]] = []

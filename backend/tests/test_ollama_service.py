@@ -275,6 +275,7 @@ def test_map_reduce_boq_extraction_populates_items_and_filters_qcbs():
 def test_ollama_primary_kpi_local_office_and_mse_exempt_checklist():
     sample_text = (
         "Bid Number: GEM/2026/B/9990001\n"
+        "Total Contract Value: INR 2,98,000 | ePBG: 5.00%\n"
         "MSE Relaxation for Years Of Experience and Turnover: Yes | Complete\n"
         "EMD Exemption: Yes\n"
         "Service/support centre required in Upper Shillong, Meghalaya.\n"
@@ -411,3 +412,64 @@ def test_ocr_pdf_page_falls_back_to_stripes_when_full_page_empty():
     assert used_vis is True
     assert calls == [False, True, True, True]
     assert "IP DOME CAMERA 4MP" in txt
+
+
+def test_clean_tender_text_deduplicates_identical_body_across_filenames():
+    dossier_body = "TECHNICAL SPECIFICATIONS & GEM PORTAL COMPLIANCE DOSSIER\n" + ("Line of spec text.\n" * 30)
+    raw = (
+        "=== OFFICIAL GeM BID DETAILS & SPECIFICATIONS ===\nBid Number: GEM/2026/B/8387458\n\n"
+        f"=== DOCUMENT: file_a.pdf ===\n{dossier_body}\n\n"
+        f"=== DOCUMENT: file_b.pdf ===\n{dossier_body}\n"
+    )
+    cleaned = OllamaService.clean_tender_text_for_llm(raw)
+    assert cleaned.count("TECHNICAL SPECIFICATIONS & GEM PORTAL COMPLIANCE DOSSIER") == 1
+
+
+def test_rejects_ungrounded_estimated_value_and_fixes_8387458_signals():
+    sample_text = (
+        "Bid Number: GEM/2026/B/8387458\n"
+        "EMD Detail\nRequired\nNo\n"
+        "ePBG Detail\nRequired\nNo\n"
+        "MSE Relaxation for Years of Experience and Turnover: No\n"
+        "MSE Purchase Preference: No\n"
+        "Technical Manpower Required: Yes\n"
+        "Network Video Recorder (NVR): ONVIF Profile S/G/T compliant.\n"
+        "FORMAT 1: NON-BLACK LISTING & NON-DEBARMENT AFFIDAVIT (To be executed on ₹100 Non-Judicial Stamp Paper and Notarized)\n"
+        "Spare parts availability for a minimum period of 5 years from commissioning.\n"
+    )
+    hallucinated_llm = {
+        "_provider": "ollama",
+        "_model": "qwen2.5:7b-instruct",
+        "executive_summary": "Integrated security bid with an estimated value of ₹2,98,000.",
+        "verdict_recommendation": "BID_RECOMMENDED",
+        "fit_score": 0,
+        "financials": {"estimated_value": "₹2,98,000", "emd_amount": "Nil / Exempt (Not Required)"},
+    }
+    mocked_boq = {
+        "_model": "qwen2.5:7b-instruct",
+        "scope_headline": "CCTV & Inverter Backup",
+        "deliverable_items": [
+            {"item_no": "1", "product": "Indoor IP Dome Camera", "description": "2MP Dome", "quantity": "N/A", "unit": "Nos", "category": "CCTV Cameras"},
+            {"item_no": "2", "product": "Indoor IP Dome Camera", "description": "2MP Dome", "quantity": "As Fitted", "unit": "Nos", "category": "CCTV Cameras"},
+            {"item_no": "3", "product": "Non-Black Listing & Non-Debarment Affidavit", "description": "Legal affidavit", "quantity": "1 Lot", "unit": "Set", "category": "AMC & Support"},
+        ],
+    }
+    with patch.object(OllamaService, "is_enabled", return_value=True), \
+         patch.object(OllamaService, "extract_structured_insights", return_value=hallucinated_llm), \
+         patch.object(OllamaService, "extract_boq_and_deliverables", return_value=mocked_boq):
+        res = TenderDeepAnalyzerService.analyze(
+            text=sample_text,
+            tender_id="GEM/2026/B/8387458",
+            title="Integrated Security Surveillance",
+            organisation="Department of Panchayati Raj",
+        )
+
+    assert res["core_stats"]["estimated_value"] == "Not Disclosed by Buyer"
+    assert "2,98,000" not in res["overall_verdict"]["llm_summary"]
+    assert res["six_pillars"]["corporate_certifications"]["onvif"]["profiles"] == ["Profile S", "Profile G", "Profile T"]
+    assert res["six_pillars"]["workforce_criteria"]["manpower_mandated"] is True
+    assert "5 years" not in res["six_pillars"]["legal_registration"]["presence_requirement"]
+    assert not any("Gumasta" in a for a in res["overall_verdict"]["key_alerts"])
+    assert res["total_boq_count"] == 1
+    assert res["boq_items"][0]["product"] == "Indoor IP Dome Camera"
+    assert not any("MANDATORY FOR EXEMPTION" in c["requirement_type"] for c in res["mandatory_documents_checklist"])
