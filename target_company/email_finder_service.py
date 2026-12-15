@@ -16,7 +16,7 @@ try:
 except ImportError:
     dns = None
 
-EMAIL_PATTERN = re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,7}\b")
+EMAIL_PATTERN = re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9][A-Za-z0-9._+-]*@[A-Za-z0-9.-]+\.[A-Za-z]{2,7}\b")
 OBFUSCATED_EMAIL_PATTERN = re.compile(
     r"\b([A-Za-z0-9._%+-]+)\s*(?:\[at\]|\(at\)|\sat\s)\s*([A-Za-z0-9.-]+)\s*(?:\[dot\]|\(dot\)|\sdot\s)\s*([A-Za-z]{2,7})\b",
     re.IGNORECASE,
@@ -57,6 +57,8 @@ def is_valid_business_email(email: str) -> bool:
     if "@" not in em:
         return False
     local, domain = em.split("@", 1)
+    if not local or "%" in local or not local[0].isalnum():
+        return False
     if domain in IGNORED_DOMAINS:
         return False
     if any(local.startswith(p) for p in IGNORED_PREFIXES):

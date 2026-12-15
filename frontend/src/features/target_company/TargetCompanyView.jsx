@@ -45,7 +45,7 @@ export const TargetCompanyView = () => {
   const [statusFilter, setStatusFilter] = useState('all');
   const [sectorFilter, setSectorFilter] = useState('all');
   const [analysisFilter, setAnalysisFilter] = useState('all');
-  const [sortBy, setSortBy] = useState('fit_score');
+  const [sortBy, setSortBy] = useState('created_at');
   const [hasEmailOnly, setHasEmailOnly] = useState(false);
   const [includeRejected, setIncludeRejected] = useState(false);
 
@@ -271,11 +271,11 @@ export const TargetCompanyView = () => {
       </div>
 
       {/* KPI Strip */}
-      <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
         {[
           { label: 'Target Companies', value: stats.total_companies, icon: Building2 },
           { label: 'With Emails', value: stats.with_emails, icon: Mail },
-          { label: 'High Fit (70+)', value: stats.high_fit, icon: Sparkles },
+          /* { label: 'High Fit (70+)', value: stats.high_fit, icon: Sparkles }, */
           { label: 'Pending AI', value: stats.pending_ai, icon: Clock },
           { label: 'Pushed to CRM', value: stats.in_crm, icon: Flame },
         ].map((card) => {
@@ -371,7 +371,7 @@ export const TargetCompanyView = () => {
           className="px-3 py-1.5 text-xs rounded-xl border border-[#E2DEEC] bg-[#FAF9FD] font-semibold text-[#1E182B]"
           title="Sort companies"
         >
-          <option value="fit_score">Sort: Best Fit</option>
+          {/* <option value="fit_score">Sort: Best Fit</option> */}
           <option value="created_at">Sort: Newest</option>
           <option value="company_name">Sort: Name</option>
         </select>
@@ -434,7 +434,7 @@ export const TargetCompanyView = () => {
               <tr className="bg-[#FAF9FD] border-b border-[#E2DEEC] text-[11px] font-bold uppercase tracking-wider text-[#5B5370]">
                 <th className="py-3 px-4">Company &amp; Source</th>
                 <th className="py-3 px-4">Why Target &amp; Buyer Type</th>
-                <th className="py-3 px-4">Fit Score</th>
+                {/* <th className="py-3 px-4">Fit Score</th> */}
                 <th className="py-3 px-4">Primary Email &amp; Contacts</th>
                 <th className="py-3 px-4">Status</th>
                 <th className="py-3 px-4 text-right">Action</th>
@@ -443,7 +443,7 @@ export const TargetCompanyView = () => {
             <tbody className="divide-y divide-[#EFEBF7] text-xs">
               {companies.length === 0 ? (
                 <tr>
-                  <td colSpan={6} className="py-10 text-center text-[#6B6380]">
+                  <td colSpan={5} className="py-10 text-center text-[#6B6380]">
                     {loading
                       ? 'Loading target companies...'
                       : 'No target companies yet. Pick a preset or enter a product & industry above and click "Find Companies".'}
@@ -516,6 +516,7 @@ export const TargetCompanyView = () => {
                       ) : null}
                     </td>
 
+                    {/* Fit Score column commented out per user request
                     <td className="py-3 px-4">
                       {comp.analysis_status === 'Analyzed' && comp.fit_score != null ? (
                         <div>
@@ -535,13 +536,11 @@ export const TargetCompanyView = () => {
                           >
                             {comp.fit_score}/100
                           </span>
-                          {/* Scoring points breakdown commented out per user request
                           {comp.score_breakdown && (
                             <div className="text-[10px] text-[#6B6380] mt-0.5 font-mono">
                               I:{comp.score_breakdown.intent} A:{comp.score_breakdown.ai_fit} IN:{comp.score_breakdown.india} C:{comp.score_breakdown.contacts}
                             </div>
                           )}
-                          */}
                         </div>
                       ) : (
                         <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-50 text-amber-800 border border-amber-200">
@@ -549,6 +548,7 @@ export const TargetCompanyView = () => {
                         </span>
                       )}
                     </td>
+                    */}
 
                     <td className="py-3 px-4">
                       {comp.primary_email ? (

@@ -97,12 +97,12 @@ def infer_sector(domain: str, company_name: str = "", buyer_type: str = "") -> s
     if d.endswith((".gov.in", ".nic.in", ".aero", ".res.in", ".ac.in")):
         return "Government / PSU"
     govt_markers = (
-        "authority", "municipal", "corporation", "ministry", "department",
+        "authority", "municipal", "municipal corporation", "ministry", "department",
         "police", "metro rail", "port trust", "smart city", "brts",
         "railways", "bharat petroleum", "steel authority", "coal india",
         "ntpc", "ongc", "gail", "iocl", "nhai", "dimts", "refinery", "power grid",
     )
-    if any(m in n for m in govt_markers) or "corp." in d or "mc." in d or "government" in b or "psu" in b:
+    if any(m in n for m in govt_markers) or "government" in b or "psu" in b:
         return "Government / PSU"
     return "Private"
 

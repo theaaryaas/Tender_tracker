@@ -47,18 +47,61 @@ class OllamaAnalyzer:
 
     @staticmethod
     def _extract_json_object(raw_text: str) -> Dict[str, Any]:
-        """Parses JSON returned by Ollama, stripping markdown fences if present."""
+        """Parses JSON returned by Ollama, stripping markdown fences and allowing control chars."""
         text = (raw_text or "").strip()
         if text.startswith("```"):
             text = re.sub(r"^```(?:json)?\s*", "", text)
             text = re.sub(r"\s*```$", "", text)
+        for strict in (True, False):
+            try:
+                return json.loads(text, strict=strict)
+            except json.JSONDecodeError:
+                pass
+        match = re.search(r"\{.*\}", text, re.DOTALL)
+        if match:
+            snippet = match.group(0)
+            for strict in (True, False):
+                try:
+                    return json.loads(snippet, strict=strict)
+                except json.JSONDecodeError:
+                    pass
+        return json.loads(text)
+
+    @classmethod
+    def _extract_email_draft_fields(cls, raw_text: str, default_subject: str) -> Dict[str, str]:
+        """Extracts subject/body from Ollama output even if small models emit unescaped newlines or quotes."""
         try:
-            return json.loads(text)
-        except json.JSONDecodeError:
-            match = re.search(r"\{.*\}", text, re.DOTALL)
-            if match:
-                return json.loads(match.group(0))
-            raise
+            parsed = cls._extract_json_object(raw_text)
+            subj = str(parsed.get("subject") or default_subject).strip()
+            body = str(parsed.get("body") or "").strip()
+            if body:
+                return {"subject": subj, "body": body}
+        except Exception:
+            pass
+
+        text = (raw_text or "").strip()
+        subj_match = re.search(r'"subject"\s*:\s*"((?:[^"\\]|\\.)*)"', text, re.DOTALL)
+        subj = subj_match.group(1) if subj_match else default_subject
+        subj = subj.replace('\\"', '"').replace("\\n", " ").strip() or default_subject
+
+        body_match = re.search(r'"body"\s*:\s*"(.*)', text, re.DOTALL)
+        if body_match:
+            body_raw = body_match.group(1).strip()
+            body_raw = re.sub(r'"\s*\}\s*```?\s*$', "", body_raw, flags=re.DOTALL)
+            body_raw = re.sub(r'"\s*$', "", body_raw)
+            body = body_raw.replace("\\r\\n", "\n").replace("\\n", "\n").replace('\\"', '"').strip()
+            if body:
+                return {"subject": subj, "body": body}
+
+        # Plain-text Subject: / Body fallback if model didn't wrap in valid JSON
+        lines = [ln for ln in text.splitlines() if ln.strip() not in ("{", "}")]
+        if lines and lines[0].lower().startswith("subject:"):
+            subj = lines[0].split(":", 1)[1].strip() or default_subject
+            body = "\n".join(lines[1:]).strip()
+            if body:
+                return {"subject": subj, "body": body}
+
+        raise ValueError("Ollama returned an incomplete email draft. Please click Regenerate Email.")
 
     @staticmethod
     def compute_score_breakdown(
@@ -177,6 +220,7 @@ class OllamaAnalyzer:
         location_hint: Optional[str] = None,
         people_list: Optional[List[Dict[str, Any]]] = None,
         mx_valid: Optional[bool] = None,
+        sector: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Calls local Ollama (/api/chat) to evaluate whether the company is a target buyer/partner
@@ -219,7 +263,8 @@ class OllamaAnalyzer:
         if not excerpt:
             raise ValueError("No website content available to analyze.")
 
-        is_govt = infer_sector(domain, company_name) == "Government / PSU"
+        resolved_sector = sector or infer_sector(domain, company_name)
+        is_govt = resolved_sector == "Government / PSU"
         sector_hint = (
             "Government / PSU organization (must classify buyer_type as 'Government / PSU Buyer')"
             if is_govt
@@ -286,6 +331,7 @@ class OllamaAnalyzer:
             domain=domain,
             company_name=company_name,
             website_text=website_text,
+            sector=resolved_sector,
         )
 
         return {
@@ -307,10 +353,11 @@ class OllamaAnalyzer:
         domain: str,
         company_name: str,
         website_text: str,
+        sector: Optional[str] = None,
     ) -> str:
         """Prevents small models from defaulting Private companies to 'Government / PSU Buyer'."""
         bt = str(raw_buyer_type or "Other").strip()
-        is_govt = infer_sector(domain, company_name) == "Government / PSU"
+        is_govt = (sector or infer_sector(domain, company_name)) == "Government / PSU"
         if is_govt:
             if bt == "Other" or "government" in bt.lower() or "psu" in bt.lower():
                 return "Government / PSU Buyer"
@@ -351,7 +398,13 @@ class OllamaAnalyzer:
             f"Proven projects: {', '.join(profile.get('known_project_experience', [])[:4])}.\n\n"
             "Write a concise, persuasive, ready-to-send cold outreach email (under 140 words in body) "
             "proposing a short 15-minute demo or partnership call. Keep tone "
-            f"{tone}. Return strictly valid JSON with ONLY:\n"
+            f"{tone}. Always sign off the email with:\n"
+            "Best regards,\n"
+            "Rishabh Sharma\n"
+            "Regional Sales Manager\n"
+            "BitVivid Solutions Pvt. Ltd.\n"
+            "Do NOT use placeholders like [Your Name], [Your Contact Information], or [Your Company Name].\n"
+            "Return strictly valid JSON with ONLY:\n"
             '{"subject": "concise email subject line", "body": "complete email body with greeting and sign-off"}'
         )
 
@@ -371,7 +424,7 @@ class OllamaAnalyzer:
             "stream": False,
             "format": "json",
             "keep_alive": "10m",
-            "options": {"temperature": 0.3, "num_ctx": 2048, "num_predict": 360},
+            "options": {"temperature": 0.3, "num_ctx": 2048, "num_predict": 600},
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
@@ -394,9 +447,35 @@ class OllamaAnalyzer:
             raise RuntimeError(f"Ollama HTTP error: {detail}") from exc
 
         content = (body_json.get("message") or {}).get("content") or body_json.get("response") or ""
-        parsed = cls._extract_json_object(content)
+        default_subject = f"VMS & AI Surveillance Partnership for {company_name}"
+        fields = cls._extract_email_draft_fields(content, default_subject)
         return {
-            "subject": str(parsed.get("subject") or f"VMS & AI Surveillance Partnership for {company_name}").strip(),
-            "body": str(parsed.get("body") or "").strip(),
+            "subject": fields["subject"],
+            "body": cls._apply_sender_signature(fields["body"]),
             "ollama_model_used": chosen_model,
         }
+
+    @staticmethod
+    def _apply_sender_signature(body: str) -> str:
+        """Replaces generic LLM sign-off placeholders with Rishabh Sharma's BitVivid signature."""
+        text = (body or "").strip()
+        replacements = [
+            (r"\[Your Name\]", "Rishabh Sharma"),
+            (r"\[(?:Your\s+)?(?:Title|Designation|Position|Role)\]", "Regional Sales Manager"),
+            (r"\[Your Contact Information\]", "Regional Sales Manager"),
+            (r"\[Your Company Name\]|\[Company Name\]", "BitVivid Solutions Pvt. Ltd."),
+            (r"\[Your (?:Email|Phone|Contact)[^\]]*\]", ""),
+        ]
+        for pattern, repl in replacements:
+            text = re.sub(pattern, repl, text, flags=re.IGNORECASE)
+        # Clean up any empty lines created by removed contact placeholders
+        text = re.sub(r"\n{3,}", "\n\n", text).strip()
+        if "rishabh sharma" not in text.lower():
+            text = (
+                f"{text}\n\n"
+                "Best regards,\n"
+                "Rishabh Sharma\n"
+                "Regional Sales Manager\n"
+                "BitVivid Solutions Pvt. Ltd."
+            )
+        return text

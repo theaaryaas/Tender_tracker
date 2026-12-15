@@ -120,6 +120,7 @@ async def _apply_ollama_analysis(
             location_hint=company.location,
             people_list=people_dicts,
             mx_valid=company.mx_valid,
+            sector=company.sector,
         )
         company.analysis_status = "Analyzed"
         company.analysis_error = None

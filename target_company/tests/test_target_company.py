@@ -70,6 +70,7 @@ def test_domain_normalization_and_exclusions():
     assert is_excluded_domain("acmesystems.in") is False
     assert infer_sector("mumbaipolice.gov.in", "Mumbai Police") == "Government / PSU"
     assert infer_sector("translineindia.com", "Transline Technologies") == "Private"
+    assert infer_sector("kapricorp.com", "KAPRI CORP") == "Private"
 
 
 def test_email_and_people_extraction_and_pattern_inference():
@@ -107,6 +108,22 @@ def test_email_and_people_extraction_and_pattern_inference():
     assert OllamaAnalyzer._normalize_buyer_type(
         "Government / PSU Buyer", "mumbaipolice.gov.in", "Mumbai Police", "City police surveillance"
     ) == "Government / PSU Buyer"
+
+    # Ensure draft-email parser handles raw newlines & unterminated JSON strings from small Ollama models
+    broken_draft = '{\n  "subject": "BitVivid VMS Demo",\n  "body": "Hi Team,\n\nWe deploy "smart" VMS.\nBest,\nBitVivid'
+    draft_fields = OllamaAnalyzer._extract_email_draft_fields(broken_draft, "Fallback Subject")
+    assert draft_fields["subject"] == "BitVivid VMS Demo"
+    assert "Hi Team," in draft_fields["body"]
+    assert "BitVivid" in draft_fields["body"]
+
+    # Ensure sender signature replaces generic LLM placeholders
+    signed = OllamaAnalyzer._apply_sender_signature(
+        "Hello,\n\nBest regards,\n[Your Name]\n[Your Contact Information]\n[Your Company Name]"
+    )
+    assert "Rishabh Sharma" in signed
+    assert "Regional Sales Manager" in signed
+    assert "BitVivid Solutions Pvt. Ltd." in signed
+    assert "[Your Name]" not in signed
 
     pattern = EmailFinderService.infer_email_pattern("acmesystems.in", ["rahul.sharma@acmesystems.in"])
     assert pattern == "first.last"

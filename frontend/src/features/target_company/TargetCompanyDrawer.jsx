@@ -144,9 +144,16 @@ export const TargetCompanyDrawer = ({
                   {company.sector === 'Government / PSU' ? 'Govt / PSU' : 'Private'}
                 </span>
               )}
+              {/* Fit Score badge commented out per user request
               <span className={`px-2 py-0.5 rounded-full text-[11px] font-bold border ${scoreColor}`}>
                 {company.fit_score != null ? `Fit ${company.fit_score}/100` : company.analysis_status}
               </span>
+              */}
+              {company.analysis_status !== 'Analyzed' && (
+                <span className="px-2 py-0.5 rounded-full text-[11px] font-bold border bg-amber-50 text-amber-800 border-amber-200">
+                  {company.analysis_status}
+                </span>
+              )}
             </div>
             <div className="flex items-center gap-3 text-xs text-[#6B6380] mt-1 flex-wrap">
               <a
@@ -536,6 +543,7 @@ export const TargetCompanyDrawer = ({
                       {copiedId === 'full-email' ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
                       <span>{copiedId === 'full-email' ? 'Copied' : 'Copy Email'}</span>
                     </button>
+                    {/* Open in Mail App button hidden per user request
                     <a
                       href={`mailto:${encodeURIComponent(emailDraft.recipient_email || company.primary_email || '')}?subject=${encodeURIComponent(emailDraft.subject)}&body=${encodeURIComponent(emailDraft.body)}`}
                       className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-bold bg-[#1E182B] text-white hover:bg-[#342A4B]"
@@ -543,6 +551,7 @@ export const TargetCompanyDrawer = ({
                       <Mail className="w-3 h-3" />
                       <span>Open in Mail App</span>
                     </a>
+                    */}
                   </div>
                 </div>
                 <div className="text-xs font-bold text-[#1E182B] bg-white px-3 py-2 rounded-lg border border-[#E2DEEC]">
