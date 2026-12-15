@@ -2,6 +2,7 @@ from fastapi import APIRouter, Depends, Query, HTTPException, BackgroundTasks
 from fastapi.responses import Response
 from sqlalchemy.orm import Session
 from typing import Optional, List, Dict, Any
+from datetime import date
 from pydantic import BaseModel
 import io
 import csv
@@ -9,6 +10,9 @@ import asyncio
 
 from backend.core.db import get_db, SessionLocal
 from backend.models.tender import Tender
+from backend.models.crm_record import CRMRecord
+from backend.models.user import User
+from backend.services.auth_service import AuthService
 from backend.services.contact_service import ContactService
 
 router = APIRouter(prefix="/contacts", tags=["Company Contacts"])
@@ -16,6 +20,28 @@ router = APIRouter(prefix="/contacts", tags=["Company Contacts"])
 class UpdateCompanyEmailRequest(BaseModel):
     company_name: str
     email: str
+
+class ContactDraftEmailRequest(BaseModel):
+    company_name: str
+    recipient_email: Optional[str] = None
+    recipient_role: Optional[str] = None
+    tender_id: Optional[str] = None
+    tender_title: Optional[str] = None
+    portals: List[str] = []
+    tone: str = "professional"
+    ollama_model: Optional[str] = None
+
+class ContactPushToCRMRequest(BaseModel):
+    company_name: str
+    email: Optional[str] = None
+    role: Optional[str] = None
+    tender_id: Optional[str] = None
+    lead_status: str = "Warm"
+    visibility: str = "all"
+    remarks: Optional[str] = None
+
+class FindWebsiteEmailsRequest(BaseModel):
+    company_name: str
 
 def trigger_background_extract(limit: int, company_name: Optional[str] = None):
     loop = asyncio.new_event_loop()
@@ -38,6 +64,7 @@ def get_company_contacts(
     limit: int = Query(50, ge=1, le=500),
     search: Optional[str] = None,
     portal: Optional[str] = None,
+    sector: Optional[str] = None,
     has_email_only: bool = Query(False, description="Filter only records with valid emails"),
     sort_by: str = Query("tender_count", description="tender_count, company, email, latest_date"),
     sort_desc: bool = True,
@@ -51,6 +78,7 @@ def get_company_contacts(
         db=db,
         search=search,
         portal=portal,
+        sector=sector,
         has_email_only=has_email_only,
         sort_by=sort_by,
         sort_desc=sort_desc
@@ -149,10 +177,123 @@ def update_company_email(
         "message": f"Successfully updated contact email for '{company_name}' to {email}"
     }
 
+@router.post("/draft-email")
+async def draft_contact_email(payload: ContactDraftEmailRequest):
+    """Uses local Ollama (same engine as Target Company) to draft an outreach email anchored to active tenders."""
+    try:
+        from target_company.ollama_analyzer import OllamaAnalyzer
+    except ImportError as exc:
+        raise HTTPException(status_code=503, detail=f"Ollama module unavailable: {exc}")
+
+    ollama_status = await OllamaAnalyzer.check_status(payload.ollama_model)
+    if not ollama_status.available:
+        raise HTTPException(status_code=503, detail=ollama_status.error or "Ollama is offline.")
+
+    domain = payload.recipient_email.split("@", 1)[-1] if payload.recipient_email and "@" in payload.recipient_email else ""
+    sector = ContactService.infer_company_sector(
+        payload.company_name,
+        [payload.recipient_email] if payload.recipient_email else [],
+    )
+    buyer_type = "Government / PSU Buyer" if sector == "Government / PSU" else "Enterprise / Procurement Buyer"
+
+    tender_context = ""
+    if payload.tender_id or payload.tender_title:
+        tender_context = (
+            f"Active procurement tender {payload.tender_id or ''}: "
+            f"{payload.tender_title or 'Video surveillance / IT infrastructure procurement'} "
+            f"({', '.join(payload.portals) if payload.portals else 'Public Portal'})."
+        )
+    else:
+        tender_context = "Active public procurement buyer for CCTV, VMS, and AI video surveillance."
+
+    try:
+        draft = await OllamaAnalyzer.draft_cold_email(
+            company_name=payload.company_name,
+            domain=domain or payload.company_name,
+            buyer_type=buyer_type,
+            matched_products=["VMS (Video Management Software)", "AITMS", "AI Video Surveillance"],
+            fit_reason=tender_context,
+            pitch_angle=f"Reference tender {payload.tender_id or ''} and offer BitVivid's OEM compliance, VMS & AI video analytics demo.",
+            recipient_name=None,
+            recipient_designation=payload.recipient_role,
+            tone=payload.tone,
+            model=payload.ollama_model,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+
+    return {
+        "subject": draft["subject"],
+        "body": draft["body"],
+        "recipient_email": payload.recipient_email,
+        "ollama_model_used": draft["ollama_model_used"],
+    }
+
+@router.post("/push-to-crm")
+def push_contact_to_crm(
+    payload: ContactPushToCRMRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(AuthService.get_current_user),
+):
+    """Pushes a tender buyer organisation + selected email straight into Bidding CRM."""
+    clean_name = payload.company_name.strip()
+    if not clean_name:
+        raise HTTPException(status_code=400, detail="Company name is required")
+
+    linked_tender: Optional[Tender] = None
+    if payload.tender_id:
+        linked_tender = db.query(Tender).filter(Tender.tender_id == payload.tender_id).first()
+
+    remarks_parts = []
+    if payload.tender_id:
+        remarks_parts.append(f"Linked Tender: {payload.tender_id}")
+    if linked_tender and linked_tender.title:
+        remarks_parts.append(f"Title: {linked_tender.title[:220]}")
+    if payload.remarks:
+        remarks_parts.append(payload.remarks)
+
+    crm_record = CRMRecord(
+        tender_id=linked_tender.id if linked_tender else None,
+        user_id=current_user.id,
+        entered_date=date.today(),
+        lead_status=payload.lead_status or "Warm",
+        bidding_status="Reviewing",
+        tender_end_date=linked_tender.closing_date if linked_tender else None,
+        company_name=clean_name,
+        client_designation=payload.role,
+        client_email=payload.email.strip().lower() if payload.email else None,
+        remarks="\n".join(remarks_parts) if remarks_parts else None,
+        visibility=payload.visibility or "all",
+    )
+    db.add(crm_record)
+    db.commit()
+    db.refresh(crm_record)
+
+    return {
+        "message": f"Pushed {clean_name} to Bidding CRM.",
+        "crm_record_id": crm_record.id,
+    }
+
+@router.post("/find-website-emails")
+async def find_company_website_emails(
+    payload: FindWebsiteEmailsRequest,
+    db: Session = Depends(get_db),
+):
+    """Resolves official website & crawls /who-is-who, /directory, /contact pages for fallback emails."""
+    try:
+        return await ContactService.find_website_emails(db=db, company_name=payload.company_name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except asyncio.TimeoutError:
+        raise HTTPException(status_code=504, detail="Website lookup timed out. Please try again.")
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Website lookup failed: {exc}")
+
 @router.get("/export/csv")
 def export_contacts_csv(
     search: Optional[str] = None,
     portal: Optional[str] = None,
+    sector: Optional[str] = None,
     has_email_only: bool = False,
     db: Session = Depends(get_db)
 ):
@@ -163,6 +304,7 @@ def export_contacts_csv(
         db=db,
         search=search,
         portal=portal,
+        sector=sector,
         has_email_only=has_email_only,
         sort_by="company",
         sort_desc=False

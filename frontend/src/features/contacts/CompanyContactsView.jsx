@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { useApp } from '../../context/AppContext';
 import { contactsApi } from '../../utils/api';
+import { CompanyContactDrawer } from './CompanyContactDrawer';
 import { 
   Building2, 
   Mail, 
@@ -47,6 +48,7 @@ export const CompanyContactsView = () => {
   const [limit, setLimit] = useState(25);
   const [search, setSearch] = useState('');
   const [portal, setPortal] = useState('all');
+  const [sectorFilter, setSectorFilter] = useState('all');
   const [hasEmailOnly, setHasEmailOnly] = useState(false);
   const [sortBy, setSortBy] = useState('tender_count');
   const [sortDesc, setSortDesc] = useState(true);
@@ -69,6 +71,9 @@ export const CompanyContactsView = () => {
   const [editEmailValue, setEditEmailValue] = useState('');
   const [savingEdit, setSavingEdit] = useState(false);
 
+  // Slide-over Company Details & AI Email Drawer
+  const [selectedCompany, setSelectedCompany] = useState(null);
+
   // Fetch contacts from backend
   const fetchContacts = useCallback(async () => {
     setLoading(true);
@@ -78,13 +83,19 @@ export const CompanyContactsView = () => {
         limit,
         search: search.trim() || undefined,
         portal: portal !== 'all' ? portal : undefined,
+        sector: sectorFilter !== 'all' ? sectorFilter : undefined,
         has_email_only: hasEmailOnly || undefined,
         sort_by: sortBy,
         sort_desc: sortDesc,
       });
 
-      setContacts(res.data.items || []);
+      const items = res.data.items || [];
+      setContacts(items);
       setTotal(res.data.total || 0);
+      setSelectedCompany((prev) => {
+        if (!prev) return null;
+        return items.find((item) => item.company_name === prev.company_name) || prev;
+      });
       if (res.data.stats) {
         setStats(res.data.stats);
       }
@@ -94,7 +105,7 @@ export const CompanyContactsView = () => {
     } finally {
       setLoading(false);
     }
-  }, [page, limit, search, portal, hasEmailOnly, sortBy, sortDesc, showNotification]);
+  }, [page, limit, search, portal, sectorFilter, hasEmailOnly, sortBy, sortDesc, showNotification]);
 
   // Debounced search
   useEffect(() => {
@@ -165,6 +176,7 @@ export const CompanyContactsView = () => {
     const url = contactsApi.getCsvUrl({
       search: search.trim() || undefined,
       portal: portal !== 'all' ? portal : undefined,
+      sector: sectorFilter !== 'all' ? sectorFilter : undefined,
       has_email_only: hasEmailOnly || undefined,
     });
     window.open(url, '_blank');
@@ -514,6 +526,20 @@ export const CompanyContactsView = () => {
             <option value="rail">RailTel</option>
           </select>
 
+          {/* Sector Filter */}
+          <select
+            value={sectorFilter}
+            onChange={(e) => {
+              setSectorFilter(e.target.value);
+              setPage(1);
+            }}
+            className="px-2.5 py-2 bg-[#FAF9FD] border border-[#E2DEEC] rounded-xl text-xs font-semibold text-[#584E6B] focus:outline-none focus:border-[#6B46C1] cursor-pointer"
+          >
+            <option value="all">All Sectors (Govt + Private)</option>
+            <option value="Government / PSU">Government / PSU</option>
+            <option value="Private">Private</option>
+          </select>
+
           {/* Sort By Filter */}
           <select
             value={sortBy}
@@ -603,6 +629,9 @@ export const CompanyContactsView = () => {
                   if (c.email_source === "Dynamic Portal Extract") {
                     sourceBadgeColor = "bg-emerald-50 text-emerald-700 border-emerald-200";
                     sourceLabel = "Live Notice Extract";
+                  } else if (c.email_source === "Official Website") {
+                    sourceBadgeColor = "bg-sky-50 text-sky-800 border-sky-200";
+                    sourceLabel = "Official Website";
                   } else if (c.email_source === "User Custom Override") {
                     sourceBadgeColor = "bg-blue-50 text-blue-700 border-blue-200";
                     sourceLabel = "Custom";
@@ -623,9 +652,26 @@ export const CompanyContactsView = () => {
                             {companyInitials || 'C'}
                           </div>
                           <div className="min-w-0">
-                            <p className="font-bold text-[#1E182B] text-xs leading-snug break-words">
-                              {c.company_name}
-                            </p>
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <button
+                                type="button"
+                                onClick={() => setSelectedCompany(c)}
+                                className="font-bold text-[#1E182B] hover:text-[#6B46C1] text-xs leading-snug break-words text-left cursor-pointer"
+                              >
+                                {c.company_name}
+                              </button>
+                              {c.sector && (
+                                <span
+                                  className={`px-1.5 py-0.2 rounded-md text-[9px] font-semibold border ${
+                                    c.sector === 'Government / PSU'
+                                      ? 'bg-sky-50 text-sky-800 border-sky-200'
+                                      : 'bg-slate-50 text-slate-700 border-slate-200'
+                                  }`}
+                                >
+                                  {c.sector === 'Government / PSU' ? 'Govt / PSU' : 'Private'}
+                                </span>
+                              )}
+                            </div>
                             {c.latest_tender_title && (
                               <p className="text-[10px] text-[#8C82A0] truncate max-w-xs mt-0.5" title={c.latest_tender_title}>
                                 {c.latest_tender_title}
@@ -641,13 +687,14 @@ export const CompanyContactsView = () => {
                           <div className="space-y-1">
                             <div className="inline-flex items-center space-x-1.5 bg-[#FAF5FF] border border-[#E9D8FD] px-2.5 py-1 rounded-lg">
                               <Mail className="w-3.5 h-3.5 text-[#6B46C1] shrink-0" />
-                              <a
-                                href={`mailto:${c.email}?subject=Inquiry regarding active tender notice`}
-                                className="font-mono text-xs font-semibold text-[#553C9A] hover:underline"
-                                title="Click to compose email"
+                              <button
+                                type="button"
+                                onClick={() => setSelectedCompany(c)}
+                                className="font-mono text-xs font-semibold text-[#553C9A] hover:underline cursor-pointer"
+                                title="Open details & AI email writer"
                               >
                                 {c.email}
-                              </a>
+                              </button>
                               <button
                                 onClick={() => handleCopy(c.email, 'Email')}
                                 className="p-0.5 text-[#8C82A0] hover:text-[#6B46C1] rounded transition cursor-pointer"
@@ -734,13 +781,14 @@ export const CompanyContactsView = () => {
                                         <div className="flex items-center justify-between gap-1.5">
                                           <div className="flex items-center space-x-1.5 min-w-0">
                                             <Mail className="w-3 h-3 text-[#6B46C1] shrink-0" />
-                                            <a
-                                              href={`mailto:${offEmail}`}
-                                              className="font-mono text-[11px] font-semibold text-[#553C9A] hover:underline truncate"
-                                              title="Click to compose email"
+                                            <button
+                                              type="button"
+                                              onClick={() => setSelectedCompany(c)}
+                                              className="font-mono text-[11px] font-semibold text-[#553C9A] hover:underline truncate cursor-pointer"
+                                              title="Open details & AI email writer"
                                             >
                                               {offEmail}
-                                            </a>
+                                            </button>
                                           </div>
                                           <div className="flex items-center space-x-1 shrink-0">
                                             <span className={`text-[9px] font-semibold px-1.5 py-0.2 rounded border ${
@@ -889,15 +937,15 @@ export const CompanyContactsView = () => {
                       {/* Actions */}
                       <td className="py-3 px-4 text-right">
                         <div className="flex items-center justify-end space-x-1.5">
-                          {c.email && (
-                            <a
-                              href={`mailto:${c.email}?subject=Inquiry regarding active procurement tenders`}
-                              className="p-1.5 bg-[#FAF9FD] hover:bg-[#E6E6FA] border border-[#E2DEEC] text-[#6B46C1] rounded-lg transition cursor-pointer"
-                              title={`Send email to ${c.email}`}
-                            >
-                              <Send className="w-3.5 h-3.5" />
-                            </a>
-                          )}
+                          <button
+                            type="button"
+                            onClick={() => setSelectedCompany(c)}
+                            className="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-[#F3EFFB] text-[#553C9A] hover:bg-[#E9E2F8] transition cursor-pointer inline-flex items-center space-x-1"
+                            title="Open details, website email lookup, AI email writer & CRM push"
+                          >
+                            <Sparkles className="w-3 h-3" />
+                            <span>Details &amp; Email</span>
+                          </button>
 
                           <button
                             onClick={() => handleOpenEdit(c)}
@@ -1038,6 +1086,16 @@ export const CompanyContactsView = () => {
           </div>
         </div>
       )}
+      {/* 8. Slide-Over Company Details, Website Lookup & AI Email Drawer */}
+      <CompanyContactDrawer
+        company={selectedCompany}
+        isOpen={Boolean(selectedCompany)}
+        onClose={() => setSelectedCompany(null)}
+        onOpenTender={openTenderDrawer}
+        onOpenEdit={handleOpenEdit}
+        onRefreshContacts={fetchContacts}
+        showNotification={showNotification}
+      />
     </div>
   );
 };

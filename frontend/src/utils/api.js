@@ -162,6 +162,9 @@ export const contactsApi = {
       params: { company_name: companyName || undefined, limit },
     });
   },
+  draftEmail: (data) => api.post('/contacts/draft-email', data),
+  pushToCrm: (data) => api.post('/contacts/push-to-crm', data),
+  findWebsiteEmails: (companyName) => api.post('/contacts/find-website-emails', { company_name: companyName }),
   getCsvUrl: (params = {}) => {
     const qs = new URLSearchParams(params).toString();
     return `/api/v1/contacts/export/csv${qs ? `?${qs}` : ''}`;

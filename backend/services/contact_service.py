@@ -122,11 +122,183 @@ class ContactService:
             return False
 
     @classmethod
+    def get_website_emails_map(cls, db: Session) -> Dict[str, Any]:
+        """Retrieves cached website / who-is-who emails discovered for tender organisations."""
+        try:
+            setting = db.query(Setting).filter(Setting.key == "company_website_emails").first()
+            if setting and setting.value_json:
+                return json.loads(setting.value_json)
+        except Exception:
+            pass
+        return {}
+
+    @classmethod
+    def save_website_emails(
+        cls, db: Session, company_name: str, payload: Dict[str, Any]
+    ) -> bool:
+        """Persists website / who-is-who emails discovered for a tender organisation."""
+        try:
+            setting = db.query(Setting).filter(Setting.key == "company_website_emails").first()
+            current_map = {}
+            if setting and setting.value_json:
+                current_map = json.loads(setting.value_json)
+
+            clean_key = company_name.strip().lower()
+            current_map[clean_key] = payload
+
+            if not setting:
+                setting = Setting(
+                    key="company_website_emails",
+                    value_json=json.dumps(current_map),
+                    description="Cached website and who-is-who emails for tender companies",
+                )
+                db.add(setting)
+            else:
+                setting.value_json = json.dumps(current_map)
+                setting.updated_at = datetime.now(timezone.utc)
+
+            db.commit()
+            return True
+        except Exception:
+            db.rollback()
+            return False
+
+    @staticmethod
+    def infer_company_sector(company_name: str, emails: Optional[List[str]] = None) -> str:
+        """Classifies a tender organisation as 'Government / PSU' vs 'Private'."""
+        domain = ""
+        for em in emails or []:
+            if "@" in em:
+                cand_domain = em.split("@", 1)[1].lower().strip()
+                if cand_domain not in ("gmail.com", "yahoo.com", "outlook.com", "hotmail.com", "rediffmail.com"):
+                    domain = cand_domain
+                    if cand_domain.endswith((".gov.in", ".nic.in", ".ac.in", ".res.in", ".aero")):
+                        break
+        try:
+            from target_company.discovery_service import infer_sector
+            return infer_sector(domain, company_name)
+        except ImportError:
+            d = domain.lower()
+            n = (company_name or "").lower()
+            if d.endswith((".gov.in", ".nic.in", ".aero", ".res.in", ".ac.in")) or any(
+                m in n for m in ("authority", "municipal", "ministry", "department", "police", "railways", "metro rail")
+            ):
+                return "Government / PSU"
+            return "Private"
+
+    @classmethod
+    async def find_website_emails(cls, db: Session, company_name: str) -> Dict[str, Any]:
+        """
+        Resolves the organisation's official website and crawls /who-is-who, /directory, /contact
+        pages using Target Company's free EmailFinderService as a fallback for missing PDF emails.
+        """
+        from target_company.discovery_service import DiscoveryService, normalize_domain, is_excluded_domain
+        from target_company.email_finder_service import EmailFinderService
+
+        clean_name = (company_name or "").strip()
+        if not clean_name:
+            raise ValueError("Company name is required")
+
+        website_url: Optional[str] = None
+        domain: Optional[str] = None
+        discovery_source = "Website Lookup"
+
+        # 1. Check if already known from existing tender emails for this organisation
+        generic_mail_domains = {
+            "nic.in", "gov.in", "gmail.com", "yahoo.com", "hotmail.com",
+            "outlook.com", "rediffmail.com", "protonmail.com", "live.com",
+        }
+        tenders = db.query(Tender).filter(Tender.organisation.ilike(f"%{clean_name}%")).limit(15).all()
+        for t in tenders:
+            corpus = f"{t.extracted_pdf_text or ''}\n{t.scope_summary or ''}"
+            for em in cls.extract_emails(corpus):
+                d = normalize_domain(em.split("@", 1)[-1])
+                if d and d not in generic_mail_domains and not is_excluded_domain(d):
+                    domain = d
+                    website_url = f"https://{d}"
+                    discovery_source = "Email Domain"
+                    break
+            if domain:
+                break
+
+        # 2. Otherwise resolve official website via Wikidata / Clearbit
+        if not domain:
+            async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
+                wiki_hits = await DiscoveryService.resolve_company_via_wikidata(
+                    client, clean_name, limit=1, require_india=False
+                )
+                if wiki_hits:
+                    domain = wiki_hits[0]["domain"]
+                    website_url = wiki_hits[0]["website_url"]
+                    discovery_source = "Wikidata Official Site"
+                else:
+                    cb_hits = await DiscoveryService.resolve_company_via_clearbit(client, clean_name, limit=1)
+                    if cb_hits:
+                        domain = cb_hits[0]["domain"]
+                        website_url = cb_hits[0]["website_url"]
+                        discovery_source = "Company Resolver"
+
+        if not domain or not website_url:
+            return {
+                "company_name": clean_name,
+                "website_url": None,
+                "domain": None,
+                "discovery_source": None,
+                "emails_found": 0,
+                "people": [],
+                "message": f"Could not resolve an official website for '{clean_name}'.",
+            }
+
+        crawl_res = await asyncio.wait_for(
+            EmailFinderService.crawl_company_site(
+                website_url=website_url,
+                domain=domain,
+                include_web_mentions=False,
+            ),
+            timeout=25.0,
+        )
+
+        people = [
+            {
+                "email": p["email"],
+                "full_name": p.get("full_name"),
+                "designation": p.get("designation"),
+                "phone": p.get("phone"),
+                "source_url": p.get("source_url") or website_url,
+                "verification_status": p.get("verification_status", "Found on Site"),
+            }
+            for p in (crawl_res.get("people") or [])
+            if p.get("email")
+        ]
+
+        saved_payload = {
+            "website_url": website_url,
+            "domain": domain,
+            "discovery_source": discovery_source,
+            "mx_valid": crawl_res.get("mx_valid"),
+            "people": people,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        cls.save_website_emails(db, clean_name, saved_payload)
+
+        return {
+            "company_name": clean_name,
+            "website_url": website_url,
+            "domain": domain,
+            "discovery_source": discovery_source,
+            "mx_valid": crawl_res.get("mx_valid"),
+            "emails_found": len(people),
+            "people": people,
+            "message": f"Found {len(people)} email(s) from {domain}" if people else f"Crawled {domain}, no public emails listed.",
+        }
+
+    @classmethod
     def get_aggregated_contacts(
         cls,
         db: Session,
         search: Optional[str] = None,
         portal: Optional[str] = None,
+        sector: Optional[str] = None,
         has_email_only: bool = False,
         sort_by: str = "tender_count", # 'tender_count' | 'company' | 'email' | 'latest_date'
         sort_desc: bool = True
@@ -147,6 +319,7 @@ class ContactService:
             crm_records = []
 
         custom_emails_map = cls.get_custom_emails_map(db)
+        website_emails_map = cls.get_website_emails_map(db)
 
         # Build CRM email lookup by normalized company name
         crm_email_map: Dict[str, List[str]] = {}
@@ -297,6 +470,31 @@ class ContactService:
             # 3. CRM emails
             crm_emails = crm_email_map.get(org_norm, [])
 
+            # 4. Website / who-is-who fallback emails
+            web_info = website_emails_map.get(org_norm) or {}
+            web_people = web_info.get("people") or []
+            web_emails = []
+            for wp in web_people:
+                wem = (wp.get("email") or "").strip().lower()
+                if wem and wem not in web_emails:
+                    web_emails.append(wem)
+                    if wem not in entry["email_sources"]:
+                        name_part = wp.get("full_name")
+                        desig_part = wp.get("designation")
+                        role_label = (
+                            f"{name_part} ({desig_part})" if name_part and desig_part
+                            else desig_part or name_part or "Official Website Contact"
+                        )
+                        entry["email_sources"][wem] = {
+                            "email": wem,
+                            "role": role_label,
+                            "org_unit": web_info.get("discovery_source") or "Official Website",
+                            "tender_id": None,
+                            "tender_title": None,
+                            "doc_url": wp.get("source_url") or web_info.get("website_url"),
+                            "source_type": "website",
+                        }
+
             primary_email = None
             email_source = None
 
@@ -306,6 +504,9 @@ class ContactService:
             elif notice_emails:
                 primary_email = notice_emails[0]
                 email_source = "Dynamic Portal Extract"
+            elif web_emails:
+                primary_email = web_emails[0]
+                email_source = "Official Website"
             elif crm_emails:
                 primary_email = crm_emails[0]
                 email_source = "CRM Contact"
@@ -315,6 +516,8 @@ class ContactService:
             if primary_email:
                 all_emails_set.add(primary_email)
             for em in notice_emails:
+                all_emails_set.add(em)
+            for em in web_emails:
                 all_emails_set.add(em)
             for em in crm_emails:
                 all_emails_set.add(em)
@@ -346,9 +549,14 @@ class ContactService:
             elif entry["tender_ids"]:
                 primary_tender_id = entry["tender_ids"][0]
 
+            company_sector = cls.infer_company_sector(entry["company_name"], all_emails)
+            if sector and sector != "all" and company_sector != sector:
+                continue
+
             final_entry = {
                 "id": entry["id"],
                 "company_name": entry["company_name"],
+                "sector": company_sector,
                 "email": primary_email,
                 "email_source": email_source,
                 "primary_tender_id": primary_tender_id,
@@ -356,6 +564,9 @@ class ContactService:
                 "all_emails": all_emails,
                 "officer_emails": officer_emails,
                 "officer_details": officer_details,
+                "website_url": web_info.get("website_url"),
+                "website_domain": web_info.get("domain"),
+                "website_emails": web_emails,
                 "tender_count": entry["tender_count"],
                 "tender_ids": entry["tender_ids"],
                 "tenders_info": entry["tenders_info"],
