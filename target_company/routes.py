@@ -35,6 +35,7 @@ router = APIRouter(prefix="/target-companies", tags=["Target Company Prospecting
 
 _PROSPECTING_STATE: Dict[str, Any] = {
     "is_running": False,
+    "cancel_requested": False,
     "progress": 0,
     "processed": 0,
     "target": 0,
@@ -155,6 +156,7 @@ async def _run_discovery_job(req: DiscoverRequest) -> None:
     try:
         _PROSPECTING_STATE.update({
             "is_running": True,
+            "cancel_requested": False,
             "progress": 5,
             "processed": 0,
             "target": 0,
@@ -178,12 +180,13 @@ async def _run_discovery_job(req: DiscoverRequest) -> None:
         analyzed_count = 0
 
         for idx, cand in enumerate(candidates):
-            if new_companies_count >= req.max_companies:
+            if _PROSPECTING_STATE.get("cancel_requested") or new_companies_count >= req.max_companies:
                 break
             domain = cand["domain"]
             _PROSPECTING_STATE["current_company"] = cand["company_name"]
             _PROSPECTING_STATE["processed"] = idx + 1
             _PROSPECTING_STATE["progress"] = min(95, int(((idx + 1) / max(1, len(candidates))) * 90) + 5)
+            _PROSPECTING_STATE["stage"] = f"Crawling {cand['company_name']}..."
 
             company = db.query(TargetCompany).filter(TargetCompany.domain == domain).first()
             is_new = company is None
@@ -203,10 +206,18 @@ async def _run_discovery_job(req: DiscoverRequest) -> None:
                 db.add(company)
                 db.flush()
 
-            crawl_res = await EmailFinderService.crawl_company_site(
-                website_url=company.website_url,
-                domain=domain,
-            )
+            try:
+                crawl_res = await asyncio.wait_for(
+                    EmailFinderService.crawl_company_site(
+                        website_url=company.website_url,
+                        domain=domain,
+                    ),
+                    timeout=35.0,
+                )
+            except asyncio.TimeoutError:
+                if is_new:
+                    db.rollback()
+                continue
             summary_text = crawl_res["summary"] or cand.get("snippet") or ""
             worth_it, _reject_reason = DiscoveryService.is_site_worth_analyzing(
                 summary_text, is_seed=bool(cand.get("is_seed"))
@@ -285,8 +296,9 @@ async def _run_discovery_job(req: DiscoverRequest) -> None:
 
         _PROSPECTING_STATE.update({
             "is_running": False,
+            "cancel_requested": False,
             "progress": 100,
-            "stage": "Discovery completed",
+            "stage": "Discovery stopped" if _PROSPECTING_STATE.get("cancel_requested") else "Discovery completed",
             "current_company": None,
         })
     except Exception as exc:
@@ -317,6 +329,7 @@ async def _run_analyze_pending_job(model: Optional[str], product_focus: str) -> 
         ollama_status = await OllamaAnalyzer.check_status(model)
         _PROSPECTING_STATE.update({
             "is_running": True,
+            "cancel_requested": False,
             "progress": 0,
             "processed": 0,
             "target": 0,
@@ -340,6 +353,8 @@ async def _run_analyze_pending_job(model: Optional[str], product_focus: str) -> 
 
         analyzed = 0
         for idx, company in enumerate(pending):
+            if _PROSPECTING_STATE.get("cancel_requested"):
+                break
             _PROSPECTING_STATE["current_company"] = company.company_name
             _PROSPECTING_STATE["processed"] = idx + 1
             _PROSPECTING_STATE["progress"] = int(((idx + 1) / max(1, len(pending))) * 100)
@@ -385,6 +400,16 @@ def start_discovery(payload: DiscoverRequest, background_tasks: BackgroundTasks)
         raise HTTPException(status_code=409, detail="A discovery scan is already running.")
     background_tasks.add_task(_trigger_discovery_sync, payload)
     return {"message": "Target company discovery started.", "status": "started"}
+
+
+@router.post("/stop")
+def stop_or_reset_scan():
+    """Requests cancellation of an active scan and resets the running lock."""
+    _PROSPECTING_STATE["cancel_requested"] = True
+    _PROSPECTING_STATE["is_running"] = False
+    _PROSPECTING_STATE["stage"] = "Scan stopped by user"
+    _PROSPECTING_STATE["current_company"] = None
+    return dict(_PROSPECTING_STATE)
 
 
 @router.post("/analyze-pending")

@@ -245,11 +245,13 @@ class EmailFinderService:
         emails: List[str] = []
         text_excerpt = ""
         try:
-            resp = await client.get(pdf_url, timeout=10.0)
-            if resp.status_code == 200 and len(resp.content) < 4_000_000:
-                reader = PdfReader(io.BytesIO(resp.content))
-                chunks = [page.extract_text() or "" for page in reader.pages[:4]]
-                text_excerpt = "\n".join(chunks)
+            resp = await client.get(pdf_url, timeout=8.0)
+            if resp.status_code == 200 and len(resp.content) < 2_500_000:
+                def _parse_pdf(raw_bytes: bytes) -> str:
+                    reader = PdfReader(io.BytesIO(raw_bytes))
+                    return "\n".join((page.extract_text() or "") for page in reader.pages[:4])
+
+                text_excerpt = await asyncio.wait_for(asyncio.to_thread(_parse_pdf, resp.content), timeout=8.0)
                 emails = cls.extract_emails_from_text(text_excerpt)
         except Exception:
             pass

@@ -288,12 +288,18 @@ def test_target_company_api_crud_crm_and_csv(isolated_client):
     assert "metrogrid.in" in csv_res.text
     assert "vikram.rao@metrogrid.in" in csv_res.text
 
+    # Stop / reset scan lock
+    stop_res = client.post("/api/v1/target-companies/stop")
+    assert stop_res.status_code == 200
+    assert stop_res.json()["is_running"] is False
+
 
 def test_discovery_seed_urls_deduplication():
     req = DiscoverRequest(
         seed_urls=["https://www.metrogrid.in/about", "metrogrid.in", "https://linkedin.com/company/foo"],
         custom_queries=[],
         include_news=False,
+        include_tradeindia=False,
         include_wiki_lists=False,
         include_wiki_search=False,
         include_osm=False,
@@ -303,3 +309,14 @@ def test_discovery_seed_urls_deduplication():
     candidates = asyncio.run(DiscoveryService.discover_candidates(req))
     assert len(candidates) == 1
     assert candidates[0]["domain"] == "metrogrid.in"
+
+
+def test_tradeindia_smb_parser():
+    fake_html = """
+    <html><head><script id="__NEXT_DATA__" type="application/json">
+    {"props":{"pageProps":{"sellers":[{"co_name":"KAPRI CORP","city":"Mumbai"},{"co_name":"MATRIX COMSEC PVT. LTD.","city":"Vadodara"}]}}}
+    </script></head><body></body></html>
+    """
+    pairs = DiscoveryService._parse_tradeindia_companies(fake_html)
+    assert ("KAPRI CORP", "Mumbai") in pairs
+    assert ("MATRIX COMSEC PVT. LTD.", "Vadodara") in pairs

@@ -41,6 +41,7 @@ class DiscoverRequest(BaseModel):
     seed_urls: List[str] = Field(default_factory=list, description="Optional direct company URLs or domains")
     max_companies: int = Field(default=25, ge=1, le=60)
     include_news: bool = True
+    include_tradeindia: bool = True
     include_wiki_lists: bool = True
     include_wiki_search: bool = True
     include_osm: bool = True

@@ -4,6 +4,7 @@ import xml.etree.ElementTree as ET
 from typing import Dict, Any, List, Optional
 from urllib.parse import urlparse, quote
 import httpx
+from bs4 import BeautifulSoup
 
 from backend.core.config import settings
 from target_company.presets import get_preset_by_id
@@ -30,6 +31,7 @@ EXCLUDED_DOMAINS = {
     "securitysystemsnews.com", "delltechnologiescapital.com", "nectarsleep.com",
     "trafficinfratech.com", "exploringindia.org",
     "uidai.gov.in", "pmjay.gov.in", "jansuraksha.gov.in", "bhamashah.rajasthan.gov.in",
+    "indiastudychannel.com", "tatanagar.com", "india.gov.in",
 }
 
 NON_COMPANY_NAME_WORDS = {
@@ -395,7 +397,7 @@ class DiscoveryService:
                     for p in pages.values():
                         for lnk in p.get("links") or []:
                             t = lnk.get("title", "")
-                            if t and not t.startswith(("List of", "Category:", "Portal:")):
+                            if t and not t.startswith(("List of", "Category:", "Portal:")) and t not in ("India",):
                                 links.append(t)
                     resolved = await cls._resolve_wiki_titles_to_websites(
                         client,
@@ -475,6 +477,107 @@ class DiscoveryService:
                         item["source_query"] = query
                         item["source_url"] = article_link or item.get("source_url")
                         item["discovery_source"] = "Project News"
+                        results.append(item)
+                    if len(results) >= limit:
+                        break
+        except Exception:
+            pass
+        return results
+
+    @classmethod
+    def _parse_tradeindia_companies(cls, html_text: str) -> List[tuple[str, str]]:
+        """Extracts unique (company_name, city) pairs from TradeIndia __NEXT_DATA__ JSON."""
+        soup = BeautifulSoup(html_text, "html.parser")
+        nd = soup.select_one("script#__NEXT_DATA__")
+        if not nd or not nd.string:
+            return []
+        pairs: List[tuple[str, str]] = []
+        seen = set()
+        # Match nearby co_name and optional city inside seller objects
+        for block in re.findall(r'\{[^{}]{0,600}"co_name"\s*:\s*"[^"]+"[^{}]{0,600}\}', nd.string):
+            m_name = re.search(r'"co_name"\s*:\s*"([^"]+)"', block)
+            if not m_name:
+                continue
+            name = m_name.group(1).encode("utf-8").decode("unicode_escape", "ignore").strip()
+            if len(name) < 3 or name.lower() in seen:
+                continue
+            seen.add(name.lower())
+            m_city = re.search(r'"city"\s*:\s*"([^"]+)"', block)
+            city = m_city.group(1).strip() if m_city else ""
+            pairs.append((name, city))
+        if not pairs:
+            for raw_name in re.findall(r'"co_name"\s*:\s*"([^"]+)"', nd.string):
+                name = raw_name.encode("utf-8").decode("unicode_escape", "ignore").strip()
+                if len(name) >= 3 and name.lower() not in seen:
+                    seen.add(name.lower())
+                    pairs.append((name, ""))
+        return pairs
+
+    @classmethod
+    async def search_tradeindia_smbs(
+        cls, preset_id: Optional[str], target_industry: str, location: str, limit: int = 15
+    ) -> List[Dict[str, Any]]:
+        """Finds small and mid-size private Indian B2B firms from TradeIndia public category pages."""
+        slug_map = {
+            "smart_city_si": ["cctv-surveillance-system", "ip-camera"],
+            "highway_anpr_itms": ["boom-barrier", "cctv-surveillance-system"],
+            "security_partners": ["ip-camera", "cctv-surveillance-system"],
+            "logistics_ports": ["warehouse-management-system", "boom-barrier"],
+            "industrial_campus": ["industrial-automation-system", "cctv-surveillance-system"],
+        }
+        ind_low = (target_industry or "").lower()
+        if preset_id and preset_id in slug_map:
+            slugs = slug_map[preset_id]
+        elif "warehouse" in ind_low or "logistics" in ind_low or "port" in ind_low:
+            slugs = ["warehouse-management-system", "boom-barrier"]
+        elif "industrial" in ind_low or "plant" in ind_low or "factory" in ind_low:
+            slugs = ["industrial-automation-system", "cctv-surveillance-system"]
+        else:
+            slugs = ["cctv-surveillance-system", "ip-camera"]
+
+        results: List[Dict[str, Any]] = []
+        loc_filter = (location or "India").split(",")[0].strip().lower()
+        is_pan_india = loc_filter in ("india", "")
+
+        try:
+            async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
+                smb_candidates: List[tuple[str, str, str]] = []
+                seen_names = set()
+                for slug in slugs[:2]:
+                    cat_url = f"https://www.tradeindia.com/manufacturers/{slug}.html"
+                    resp = await client.get(cat_url, headers=cls._browser_headers())
+                    if resp.status_code != 200:
+                        continue
+                    for name, city in cls._parse_tradeindia_companies(resp.text):
+                        if name.lower() in seen_names:
+                            continue
+                        if not is_pan_india and city and loc_filter not in city.lower():
+                            continue
+                        seen_names.add(name.lower())
+                        smb_candidates.append((name, city, cat_url))
+
+                for name, city, cat_url in smb_candidates[: limit * 3]:
+                    clean_query = re.sub(
+                        r"\b(?:PVT\.?|PRIVATE|LIMITED|LTD\.?|INDIA)\b",
+                        "",
+                        name,
+                        flags=re.IGNORECASE,
+                    ).strip(" .,")
+                    if len(clean_query) < 3:
+                        continue
+                    resolved = await cls.resolve_company_via_clearbit(client, clean_query, limit=1)
+                    if not resolved:
+                        resolved = await cls.resolve_company_via_wikidata(
+                            client, clean_query, limit=1, require_india=True
+                        )
+                    for item in resolved:
+                        item["company_name"] = name[:255]
+                        item["sector"] = "Private"
+                        if city:
+                            item["location"] = f"{city}, India"
+                        item["source_query"] = cat_url.rsplit("/", 1)[-1]
+                        item["source_url"] = cat_url
+                        item["discovery_source"] = "TradeIndia SMB Directory"
                         results.append(item)
                     if len(results) >= limit:
                         break
@@ -626,6 +729,13 @@ class DiscoveryService:
         wiki_lists = preset.osm_tags if preset and preset.osm_tags else ["Smart Cities Mission", "List of Indian IT companies"]
 
         tasks = []
+        if req.include_tradeindia:
+            tasks.append(
+                cls.search_tradeindia_smbs(
+                    req.preset_id, req.target_industry, loc, limit=max(12, req.max_companies // 2 + 5)
+                )
+            )
+
         if req.include_news:
             news_query = f"({queries[0]}) OR (system integrator wins CCTV OR smart city OR ITMS {loc})"
             tasks.append(cls.search_google_news_companies(news_query, loc, limit=18))
