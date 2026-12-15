@@ -34,9 +34,24 @@ services:
       - ./chatbot:/app/chatbot
     env_file:
       - .env
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     depends_on:
       postgres:
         condition: service_healthy
+
+  # Optional containerized Ollama for developers without native Ollama:
+  # Run with: OLLAMA_BASE_URL=http://ollama:11434 docker compose --profile ollama up -d
+  # Then once: docker compose exec ollama ollama pull qwen2.5:7b-instruct
+  ollama:
+    image: ollama/ollama:latest
+    container_name: bitvivid-tender-ollama
+    profiles: ["ollama"]
+    restart: unless-stopped
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama_models:/root/.ollama
 
   frontend:
     build:
@@ -56,3 +71,4 @@ services:
 volumes:
   tender_data:
   postgres_data:
+  ollama_models:

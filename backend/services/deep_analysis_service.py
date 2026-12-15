@@ -18,41 +18,280 @@ class TenderDeepAnalyzerService:
     """
 
     @classmethod
-    def extract_text_from_pdf_bytes(cls, pdf_bytes: bytes) -> str:
-        """Extracts readable text across all pages preserving Hindi and English, with image OCR fallback."""
+    def _preprocess_scan_for_tesseract(cls, raw_img: Any) -> Any:
+        """Auto-deskews a scanned page and strips horizontal/vertical table borders via NumPy."""
+        from PIL import Image, ImageOps
+        gray = ImageOps.grayscale(raw_img)
+        try:
+            import numpy as np
+
+            # 1. Estimate skew (-3 deg to +3 deg in 0.25 deg steps) via horizontal projection variance
+            small = gray.resize((max(1, gray.width // 3), max(1, gray.height // 3)))
+            best_ang, best_score = 0.0, -1.0
+            for step in range(-12, 13):
+                ang = step * 0.25
+                rot = small.rotate(ang, fillcolor=255)
+                r_arr = (np.array(rot) < 180).astype(np.int32)
+                score = float(np.var(r_arr.sum(axis=1)))
+                if score > best_score:
+                    best_score, best_ang = score, ang
+            if abs(best_ang) > 0.1:
+                gray = gray.rotate(best_ang, resample=Image.Resampling.BICUBIC, fillcolor=255)
+
+            # 2. Strip long horizontal and vertical table borders that break Tesseract cells
+            arr = np.array(gray)
+            dark = (arr < 200).astype(np.int32)
+
+            def _strip_lines(d: Any, win: int = 90, thresh: int = 76, axis: int = 1) -> Any:
+                if axis == 1:
+                    if d.shape[1] <= win:
+                        return np.zeros_like(d, dtype=bool)
+                    cs = np.cumsum(np.pad(d, ((0, 0), (1, 0))), axis=1)
+                    core = (cs[:, win:] - cs[:, :-win]) >= thresh
+                    hits = np.zeros_like(d, dtype=np.int32)
+                    hits[:, win // 2 : win // 2 + core.shape[1]] = core.astype(np.int32)
+                    h2 = np.cumsum(np.pad(hits, ((0, 0), (1, 0))), axis=1)
+                    span = (h2[:, win:] - h2[:, :-win]) > 0
+                    m = np.zeros_like(d, dtype=bool)
+                    m[:, win // 2 : win // 2 + span.shape[1]] = span
+                    out = m.copy()
+                    for dy in (-1, 1):
+                        if dy > 0:
+                            out[dy:, :] |= m[:-dy, :]
+                        else:
+                            out[:dy, :] |= m[-dy:, :]
+                    return out & (d.astype(bool) | np.roll(d.astype(bool), 1, axis=0) | np.roll(d.astype(bool), -1, axis=0))
+                if d.shape[0] <= win:
+                    return np.zeros_like(d, dtype=bool)
+                cs = np.cumsum(np.pad(d, ((1, 0), (0, 0))), axis=0)
+                core = (cs[win:, :] - cs[:-win, :]) >= thresh
+                hits = np.zeros_like(d, dtype=np.int32)
+                hits[win // 2 : win // 2 + core.shape[0], :] = core.astype(np.int32)
+                h2 = np.cumsum(np.pad(hits, ((1, 0), (0, 0))), axis=0)
+                span = (h2[win:, :] - h2[:-win, :]) > 0
+                m = np.zeros_like(d, dtype=bool)
+                m[win // 2 : win // 2 + span.shape[0], :] = span
+                out = m.copy()
+                for dx in (-1, 1):
+                    if dx > 0:
+                        out[:, dx:] |= m[:, :-dx]
+                    else:
+                        out[:, :dx] |= m[:, -dx:]
+                return out & (d.astype(bool) | np.roll(d.astype(bool), 1, axis=1) | np.roll(d.astype(bool), -1, axis=1))
+
+            mask = _strip_lines(dark, 90, 76, 1) | _strip_lines(dark, 90, 76, 0)
+            cleaned = arr.copy()
+            cleaned[mask] = 255
+            return ImageOps.autocontrast(Image.fromarray(cleaned), cutoff=1)
+        except Exception:
+            return ImageOps.autocontrast(gray)
+
+    @staticmethod
+    def _is_ocr_text_usable(txt: str) -> bool:
+        """Checks whether fast Tesseract output is dense and clean enough to skip slow Vision OCR."""
+        clean = (txt or "").strip()
+        if len(clean) < 120:
+            return False
+        alnum = sum(1 for c in clean if c.isalnum())
+        return (alnum / max(1, len(clean))) >= 0.50
+
+    @classmethod
+    def _ocr_pdf_page(
+        cls,
+        fitz_page: Any = None,
+        pypdf_page: Any = None,
+        page_num: int = 1,
+        enable_vision_ocr: bool = True,
+    ) -> tuple[str, bool]:
+        """
+        Extracts text/tables from a scanned PDF page cleanly and fast:
+        1. Try deskewed + table-border-stripped 300 DPI Tesseract OCR (~2-5s/page, exact for printed scans/tables).
+        2. Escalate to Ollama Vision (qwen3-vl:4b, full-page then 3-stripe fallback) only when Tesseract text is missing/noisy.
+        Returns (extracted_text, used_vision_bool).
+        """
+        fast_tess_txt = ""
+        try:
+            import pytesseract
+            from PIL import Image
+
+            def _prep_and_ocr(raw_img: Any) -> str:
+                enhanced = cls._preprocess_scan_for_tesseract(raw_img)
+                for lang in ("eng", "eng+hin"):
+                    for cfg in ("--psm 6", ""):
+                        try:
+                            txt = pytesseract.image_to_string(enhanced, lang=lang, config=cfg).strip()
+                            if txt:
+                                return txt
+                        except Exception:
+                            continue
+                return ""
+
+            if fitz_page is not None:
+                try:
+                    pix = fitz_page.get_pixmap(dpi=300)
+                    img = Image.open(io.BytesIO(pix.tobytes("png")))
+                    fast_tess_txt = _prep_and_ocr(img)
+                except Exception:
+                    fast_tess_txt = ""
+            elif pypdf_page is not None:
+                chunks = []
+                for img_obj in getattr(pypdf_page, "images", []):
+                    im = Image.open(io.BytesIO(img_obj.data))
+                    t = _prep_and_ocr(im)
+                    if t:
+                        chunks.append(t)
+                fast_tess_txt = "\n".join(chunks)
+
+            if cls._is_ocr_text_usable(fast_tess_txt):
+                return fast_tess_txt, False
+        except Exception:
+            fast_tess_txt = ""
+
+        # 2. Escalate to Ollama Vision OCR when fast OCR yielded sparse/garbled output (e.g. photo/handwriting/dense blur)
+        if enable_vision_ocr and fitz_page is not None:
+            try:
+                from PIL import Image, ImageOps
+                import fitz
+                from backend.services.ollama_service import OllamaService
+
+                if OllamaService.is_enabled() and OllamaService.resolve_vision_model():
+                    def _render_jpeg(clip_rect: Any = None, dpi: int = 140) -> bytes:
+                        pix = (
+                            fitz_page.get_pixmap(dpi=dpi, clip=clip_rect)
+                            if clip_rect is not None
+                            else fitz_page.get_pixmap(dpi=dpi)
+                        )
+                        im = Image.open(io.BytesIO(pix.tobytes("png")))
+                        gray = ImageOps.grayscale(im)
+                        buf = io.BytesIO()
+                        gray.save(buf, format="JPEG", quality=88)
+                        return buf.getvalue()
+
+                    vis_txt = OllamaService.ocr_page_image_with_vision(
+                        _render_jpeg(dpi=130), page_num=page_num, compact=False, timeout=90.0
+                    )
+                    if vis_txt and len(vis_txt.strip()) >= 80:
+                        return vis_txt.strip(), True
+
+                    rect = fitz_page.rect
+                    stripe_texts: List[str] = []
+                    for y0_frac, y1_frac in ((0.0, 0.37), (0.33, 0.70), (0.65, 1.0)):
+                        clip = fitz.Rect(0, rect.height * y0_frac, rect.width, rect.height * y1_frac)
+                        part_txt = OllamaService.ocr_page_image_with_vision(
+                            _render_jpeg(clip_rect=clip, dpi=135), page_num=page_num, compact=True, timeout=160.0
+                        )
+                        if part_txt and part_txt.strip():
+                            stripe_texts.append(part_txt.strip())
+                    combined_stripes = "\n\n".join(stripe_texts).strip()
+                    if len(combined_stripes) >= 40:
+                        return combined_stripes, True
+            except Exception:
+                pass
+
+        return fast_tess_txt, False
+
+    @classmethod
+    def extract_text_from_pdf_bytes(cls, pdf_bytes: bytes, enable_vision_ocr: bool = True) -> str:
+        """
+        Extracts readable text across all pages preserving Hindi and English.
+        Uses pdfplumber/PyMuPDF for clean tables and per-page OCR fallback for scanned pages.
+        """
         if not pdf_bytes:
             return ""
         try:
-            reader = PdfReader(io.BytesIO(pdf_bytes))
-            pages = []
-            for i, p in enumerate(reader.pages):
-                txt = p.extract_text() or ""
-                if txt.strip():
-                    pages.append(f"--- [PAGE {i+1} OF {len(reader.pages)}] ---\n{txt.strip()}")
+            fitz_doc = None
+            plumber_pdf = None
+            pypdf_reader = None
 
-            raw_result = "\n\n".join(pages)
-            if len(raw_result.strip()) > 50:
-                return raw_result
-
-            # If extracted digital text is very short or empty, attempt image extraction & OCR
             try:
-                import pytesseract
-                from PIL import Image
-                ocr_pages = []
-                for i, p in enumerate(reader.pages):
-                    page_ocr = []
-                    for img in getattr(p, "images", []):
-                        im = Image.open(io.BytesIO(img.data))
-                        ocr_txt = pytesseract.image_to_string(im)
-                        if ocr_txt.strip():
-                            page_ocr.append(ocr_txt.strip())
-                    if page_ocr:
-                        ocr_pages.append(f"--- [PAGE {i+1} OF {len(reader.pages)} OCR] ---\n" + "\n".join(page_ocr))
-                if ocr_pages:
-                    return "\n\n".join(ocr_pages)
+                import fitz  # PyMuPDF
+                fitz_doc = fitz.open(stream=pdf_bytes, filetype="pdf")
             except Exception:
-                pass
-            return raw_result
+                fitz_doc = None
+
+            try:
+                import pdfplumber
+                plumber_pdf = pdfplumber.open(io.BytesIO(pdf_bytes))
+            except Exception:
+                plumber_pdf = None
+
+            if fitz_doc is None or plumber_pdf is None:
+                try:
+                    pypdf_reader = PdfReader(io.BytesIO(pdf_bytes))
+                except Exception:
+                    pypdf_reader = None
+
+            total_pages = (
+                len(fitz_doc) if fitz_doc is not None
+                else len(plumber_pdf.pages) if plumber_pdf is not None
+                else len(pypdf_reader.pages) if pypdf_reader is not None
+                else 0
+            )
+            if total_pages == 0:
+                return ""
+
+            pages: List[str] = []
+            for idx in range(total_pages):
+                page_txt = ""
+                if fitz_doc is not None:
+                    try:
+                        page_txt = (fitz_doc[idx].get_text("text") or "").strip()
+                    except Exception:
+                        page_txt = ""
+
+                # Enrich/fallback with pdfplumber table extraction when available
+                table_blocks: List[str] = []
+                if plumber_pdf is not None and idx < len(plumber_pdf.pages):
+                    try:
+                        p_page = plumber_pdf.pages[idx]
+                        if not page_txt:
+                            page_txt = (p_page.extract_text() or "").strip()
+                        for tbl in (p_page.extract_tables() or []):
+                            rows = [
+                                " | ".join((cell or "").replace("\n", " ").strip() for cell in row)
+                                for row in tbl
+                                if row and any((c or "").strip() for c in row)
+                            ]
+                            if rows:
+                                table_blocks.append("\n".join(rows))
+                    except Exception:
+                        pass
+
+                if not page_txt and pypdf_reader is not None and idx < len(pypdf_reader.pages):
+                    try:
+                        page_txt = (pypdf_reader.pages[idx].extract_text() or "").strip()
+                    except Exception:
+                        page_txt = ""
+
+                # Per-page OCR fallback handles mixed/scanned PDFs (Vision OCR first, then Tesseract)
+                if len(page_txt) < 40 and not table_blocks:
+                    ocr_txt, used_vis = cls._ocr_pdf_page(
+                        fitz_page=fitz_doc[idx] if fitz_doc is not None else None,
+                        pypdf_page=pypdf_reader.pages[idx] if pypdf_reader is not None and idx < len(pypdf_reader.pages) else None,
+                        page_num=idx + 1,
+                        enable_vision_ocr=enable_vision_ocr,
+                    )
+                    if ocr_txt:
+                        tag = "VISION OCR" if used_vis else "OCR"
+                        pages.append(f"--- [PAGE {idx+1} OF {total_pages} {tag}] ---\n{ocr_txt}")
+                        continue
+
+                combined_page = page_txt
+                if table_blocks:
+                    tables_joined = "\n\n".join(table_blocks)
+                    # Append tables only if they provide structured rows beyond raw text
+                    if len(tables_joined) > 20 and tables_joined[:60] not in page_txt:
+                        combined_page = f"{page_txt}\n\n[Extracted Tables]\n{tables_joined}".strip()
+
+                if combined_page:
+                    pages.append(f"--- [PAGE {idx+1} OF {total_pages}] ---\n{combined_page}")
+
+            if fitz_doc is not None:
+                fitz_doc.close()
+            if plumber_pdf is not None:
+                plumber_pdf.close()
+
+            return "\n\n".join(pages)
         except Exception as e:
             return f"Error extracting text from PDF: {str(e)}"
 
@@ -225,16 +464,370 @@ class TenderDeepAnalyzerService:
         return items
 
     @classmethod
+    def _normalize_llm_boq_items(cls, raw_items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Normalizes Map-Reduce Ollama deliverable/BOQ items into the UI table schema, filtering QCBS marks."""
+        items: List[Dict[str, Any]] = []
+        seen = set()
+        for idx, it in enumerate(raw_items or [], start=1):
+            if not isinstance(it, dict):
+                continue
+            prod = str(it.get("product") or "").strip()
+            desc = str(it.get("description") or prod).strip()
+            if not prod or len(prod) < 2:
+                continue
+            low_all = f"{prod} {desc}".lower()
+            if any(bad in low_all for bad in (
+                "qcbs", "qualifying marks", "max marks", "points)", "evaluation criteria", "weightage",
+                "minimum floor price", "generic option clause", "type of premises", "control unit type",
+                "amc type", "iss components", "generic malicious code",
+            )):
+                continue
+            unit = str(it.get("unit") or "Nos").strip()
+            if unit.lower() in ("marks", "mark", "points", "point", "pts", "score"):
+                continue
+            qty = str(it.get("quantity") or "1").strip()
+            site = str(it.get("site_or_group") or "").strip()
+            full_desc = f"[{site}] {desc}" if site and site.lower() not in desc.lower() and site.lower() != "general" else desc
+            dkey = (re.sub(r"[^a-z0-9]", "", prod.lower())[:28], qty, site.lower())
+            if dkey in seen:
+                continue
+            seen.add(dkey)
+            raw_cat = str(it.get("category") or "").strip()
+            if not raw_cat or "|" in raw_cat or len(raw_cat) > 45:
+                raw_cat = cls._classify_hardware_category(full_desc)
+            items.append({
+                "item_no": str(it.get("item_no") or idx),
+                "product": prod,
+                "description": full_desc,
+                "quantity": qty,
+                "unit": unit,
+                "make": str(it.get("make") or "").strip(),
+                "category": raw_cat,
+            })
+        return items
+
+    @classmethod
+    def _merge_ollama_insights(
+        cls,
+        result: Dict[str, Any],
+        llm_insights: Dict[str, Any],
+        source_lower: str = "",
+    ) -> Dict[str, Any]:
+        """Merges semantic Ollama LLM findings into the deterministic 6-pillar schema."""
+        result["llm_insights"] = llm_insights
+        result["analysis_engine"] = f"hybrid_ollama ({llm_insights.get('_model', 'ollama')})"
+
+        verdict = result.get("overall_verdict") or {}
+        alerts: List[str] = list(verdict.get("key_alerts") or [])
+        core_stats = result.get("core_stats") or {}
+
+        def _add_alert(msg: str) -> None:
+            clean = (msg or "").strip()
+            if clean and not any(clean.lower() == a.lower() for a in alerts):
+                alerts.append(clean)
+
+        # Surface GeM-vs-SoW conflicts and hidden traps extracted by Ollama
+        for conflict in llm_insights.get("conflicts_and_traps") or []:
+            _add_alert(f"LLM CONFLICT / TRAP: {conflict}")
+
+        site_visit = llm_insights.get("site_visit") or {}
+        if site_visit.get("required"):
+            proof_note = " (signed & stamped proof mandatory)" if site_visit.get("proof_required") else ""
+            sv_venue = site_visit.get("venue") or core_stats.get("site_visit_venue") or core_stats.get("consignee_address")
+            vn_txt = f" at {sv_venue}" if sv_venue else ""
+            _add_alert(f"MANDATORY SITE VISIT{vn_txt}{proof_note}: {site_visit.get('details') or 'Verify site before bidding.'}")
+
+        pre_bid = llm_insights.get("pre_bid_meeting") or {}
+        if pre_bid.get("mandatory"):
+            dt = f" on {pre_bid.get('date')}" if pre_bid.get("date") else ""
+            pb_v = pre_bid.get("venue") or core_stats.get("pre_bid_venue") or core_stats.get("consignee_address")
+            vn = f" at {pb_v}" if pb_v else ""
+            _add_alert(f"PRE-BID MEETING{dt}{vn}: {pre_bid.get('details') or 'Attendance required.'}")
+
+        # Override fallback KPI fields when regex couldn't resolve exact values
+        fin_llm = llm_insights.get("financials") or {}
+        if isinstance(fin_llm, dict):
+            if fin_llm.get("estimated_value") and core_stats.get("estimated_value") in ("Not Disclosed by Buyer", "", None):
+                core_stats["estimated_value"] = str(fin_llm["estimated_value"]).strip()
+            if fin_llm.get("emd_amount") and core_stats.get("emd_amount") in ("Check Tender ATC / PDF", "", None):
+                core_stats["emd_amount"] = str(fin_llm["emd_amount"]).strip()
+                fin_p3_emd = result.get("six_pillars", {}).get("financial_criteria", {}).get("emd_details")
+                if isinstance(fin_p3_emd, dict):
+                    fin_p3_emd["standard_emd"] = core_stats["emd_amount"]
+            if fin_llm.get("epbg_summary") and core_stats.get("epbg_summary") in ("Nil / Exempt (Not Required)", "", None):
+                epbg_str = str(fin_llm["epbg_summary"]).strip()
+                if "%" in epbg_str:
+                    core_stats["epbg_summary"] = epbg_str
+                    core_stats["epbg_required"] = True
+
+        local_llm = llm_insights.get("local_office") or {}
+        local_chk = result.get("criteria_checks", {}).get("local_office") or {}
+        llm_loc_raw = (local_llm.get("location") or llm_insights.get("consignee_address") or "").strip()
+        if llm_loc_raw.lower().startswith(("ministry", "department", "central")):
+            llm_loc_raw = ""
+        preferred_loc = llm_loc_raw or core_stats.get("consignee_address") or local_chk.get("jurisdiction") or "Consignee Location"
+
+        legal_p2 = result.get("six_pillars", {}).get("legal_registration") or {}
+        if local_llm.get("required"):
+            if local_llm.get("carry_in_only_exception") and not local_chk.get("is_local_mandatory"):
+                _add_alert(f"SERVICE CENTRE NOTE ({preferred_loc}): {local_llm.get('details') or 'Required unless on-site warranty offered.'}")
+            else:
+                local_chk["is_local_mandatory"] = True
+                if llm_loc_raw:
+                    local_chk["jurisdiction"] = llm_loc_raw
+                elif local_chk.get("jurisdiction", "").lower().startswith(("ministry", "department", "central")) or local_chk.get("jurisdiction", "").lower() in ("all-india (open)", "state of consignee", "consignee location", ""):
+                    local_chk["jurisdiction"] = preferred_loc
+                final_loc = local_chk["jurisdiction"]
+                local_chk["status"] = "STRICT_LOCAL_MANDATE"
+                local_chk["badge"] = "rose"
+                local_chk["title"] = f"Strict Local Office Mandate: {final_loc}"
+                if local_llm.get("source_quote"):
+                    local_chk["clause"] = local_llm["source_quote"]
+                elif local_llm.get("details"):
+                    local_chk["clause"] = local_llm["details"]
+                proof_desc = local_llm.get("details") or local_chk.get("office_proof_note") or "documentary office evidence"
+                local_chk["impact"] = f"⚠️ CRITICAL BLOCKER: Buyer mandates an office/service centre in {final_loc}. Proof: {proof_desc}."
+                if legal_p2:
+                    legal_p2["gumasta_mandate_scope"] = "MUNICIPAL_ALL_BIDDERS"
+                    legal_p2["gumasta_badge"] = "rose"
+                    legal_p2["gumasta_title"] = f"Strict Local Office Mandate ({final_loc})"
+                    legal_p2["gumasta_explanation"] = local_chk["impact"]
+                _add_alert(f"LOCAL OFFICE REQUIRED ({final_loc}): {local_llm.get('details') or 'Documentary evidence required.'}")
+        elif local_chk.get("is_local_mandatory"):
+            cur_jur = (local_chk.get("jurisdiction") or "").lower()
+            if cur_jur.startswith(("ministry", "department", "central")) or cur_jur in ("state of consignee", "consignee location"):
+                local_chk["jurisdiction"] = preferred_loc
+            if local_llm.get("source_quote") and not local_chk.get("office_proof_note"):
+                local_chk["office_proof_note"] = local_llm["source_quote"]
+
+        # Override verdict recommendation & score when Ollama returns a valid classification,
+        # but NEVER let Ollama soften a deterministic hard blocker (e.g. Local Office / Site Visit / STQC / ISO 27001)
+        rec = (llm_insights.get("verdict_recommendation") or "").strip().upper()
+        badge_map = {
+            "BID_RECOMMENDED": ("emerald", "✓ HIGH ELIGIBILITY (Bid Recommended)"),
+            "CONDITIONAL_BID": ("amber", "⚠️ CONDITIONAL ELIGIBILITY (Review Blockers)"),
+            "HIGH_RISK_BLOCKER": ("rose", "🛑 HIGH RISK / BLOCKER (Review Before Bidding)"),
+        }
+        severity_rank = {"BID_RECOMMENDED": 0, "CONDITIONAL_BID": 1, "HIGH_RISK_BLOCKER": 2}
+        cur_v = verdict.get("verdict") or "CONDITIONAL_BID"
+        has_hard_blocker = bool(
+            local_chk.get("is_local_mandatory")
+            or result.get("core_stats", {}).get("site_visit_required")
+            or result.get("criteria_checks", {}).get("software_certifications", {}).get("stqc", {}).get("is_hard_blocker")
+            or result.get("six_pillars", {}).get("corporate_certifications", {}).get("iso_27001", {}).get("required")
+        )
+        if rec in badge_map:
+            if severity_rank.get(rec, 0) >= severity_rank.get(cur_v, 0) or not has_hard_blocker:
+                verdict["verdict"] = rec
+                verdict["badge"], default_title = badge_map[rec]
+                verdict["title"] = (llm_insights.get("verdict_title") or "").strip() or default_title
+
+        fit_score = llm_insights.get("fit_score")
+        if isinstance(fit_score, (int, float)) and not isinstance(fit_score, bool):
+            bounded_score = max(15, min(95, int(fit_score)))
+            cur_score = verdict.get("score", 70)
+            verdict["score"] = min(cur_score, bounded_score) if has_hard_blocker else bounded_score
+
+        if llm_insights.get("executive_summary"):
+            verdict["llm_summary"] = llm_insights["executive_summary"]
+
+        verdict["key_alerts"] = alerts
+        result["overall_verdict"] = verdict
+
+        # Enrich / override Pillar 1: Corporate Certifications
+        certs_llm = llm_insights.get("certifications") or {}
+        certs_p1 = result.get("six_pillars", {}).get("corporate_certifications") or {}
+        if isinstance(certs_llm, dict) and certs_p1:
+            for key_name in ("iso_9001", "iso_27001", "iso_20000_1"):
+                if certs_llm.get(key_name) and not certs_p1.get(key_name, {}).get("required"):
+                    certs_p1[key_name]["required"] = True
+                    certs_p1[key_name]["status"] = "Mandatory"
+                    certs_p1[key_name]["badge"] = "amber"
+            if certs_llm.get("cmmi_level") and not certs_p1.get("cmmi", {}).get("required"):
+                certs_p1["cmmi"]["required"] = True
+                certs_p1["cmmi"]["level"] = str(certs_llm["cmmi_level"])
+                certs_p1["cmmi"]["status"] = f"Mandatory ({certs_llm['cmmi_level']})"
+                certs_p1["cmmi"]["badge"] = "rose"
+            certs_p1["total_certs_mandated"] = sum([
+                1 if certs_p1.get("iso_9001", {}).get("required") else 0,
+                1 if certs_p1.get("iso_27001", {}).get("required") else 0,
+                1 if certs_p1.get("iso_20000_1", {}).get("required") else 0,
+                1 if certs_p1.get("cmmi", {}).get("required") else 0,
+                1 if certs_p1.get("stqc", {}).get("required") else 0,
+                1 if certs_p1.get("cert_in", {}).get("required") else 0,
+                1 if certs_p1.get("onvif", {}).get("required") else 0,
+            ])
+
+        # Enrich Pillar 3: Financial & Turnover details
+        to_llm = llm_insights.get("turnover_requirement") or {}
+        fin_p3 = result.get("six_pillars", {}).get("financial_criteria") or {}
+        if isinstance(to_llm, dict) and fin_p3:
+            slabs = fin_p3.get("turnover_slabs") or []
+            if slabs and to_llm.get("amount_display"):
+                if "check atc" in (slabs[0].get("annual_turnover") or "").lower() or to_llm.get("each_year_mandatory"):
+                    slabs[0]["annual_turnover"] = str(to_llm["amount_display"])
+            if slabs and to_llm.get("details"):
+                slabs[0]["description"] = str(to_llm["details"])
+            if to_llm.get("net_worth_required") is True:
+                fin_p3["net_worth"] = {
+                    "required": True,
+                    "mandate": "Positive Net Worth Mandatory",
+                    "description": fin_p3.get("net_worth", {}).get("description") or "Positive Net Worth as per audited balance sheet.",
+                }
+
+        # Override Pillar 4: Past Project Experience with grounded Ollama summary
+        exp_llm = llm_insights.get("experience_requirement") or {}
+        exp_p4 = result.get("six_pillars", {}).get("experience_criteria") or {}
+        if isinstance(exp_llm, dict) and exp_p4 and (exp_llm.get("summary") or exp_llm.get("years_required")):
+            slabs = exp_p4.get("experience_slabs") or []
+            if slabs:
+                if exp_llm.get("years_required"):
+                    slabs[0]["date_window"] = str(exp_llm["years_required"])
+                if exp_llm.get("summary"):
+                    slabs[0]["requirement"] = str(exp_llm["summary"])
+                    slabs[0]["scope_type"] = str(exp_llm.get("submission_proof") or slabs[0].get("scope_type") or "")
+            if exp_llm.get("eligible_clients"):
+                exp_p4["eligible_clients"] = str(exp_llm["eligible_clients"])
+            if exp_llm.get("submission_proof"):
+                exp_p4["submission_formats"] = [str(exp_llm["submission_proof"])]
+            if exp_llm.get("exclusions"):
+                exp_p4["exclusions"] = {
+                    **(exp_p4.get("exclusions") or {}),
+                    "details": str(exp_llm["exclusions"]),
+                }
+
+        # Override Pillar 5: Workforce & Security Vetting when Ollama detects mandated roles
+        wf_llm = llm_insights.get("workforce_requirement") or {}
+        wf_p5 = result.get("six_pillars", {}).get("workforce_criteria") or {}
+        if isinstance(wf_llm, dict) and wf_p5 and wf_llm.get("mandated"):
+            roles = [str(r).strip() for r in (wf_llm.get("roles") or []) if str(r).strip()]
+            vetting = (wf_llm.get("security_vetting") or "").strip()
+            wf_p5["manpower_mandated"] = True
+            wf_p5["badge"] = "teal"
+            wf_p5["title"] = wf_llm.get("title") or "Mandated Project Team & Technical Roles"
+            wf_p5["explanation"] = wf_llm.get("summary") or wf_p5.get("explanation") or "Tender mandates specific project team roles and qualification CVs."
+            if roles:
+                wf_p5["headcount_slabs"] = [
+                    {"tier": "Mandated Team", "headcount": f"{len(roles)} Specified Roles", "scope": ", ".join(roles)}
+                ]
+                wf_p5["resource_qualifications"] = [
+                    {"code": r, "qualifications": "CV & experience proof per tender qualification criteria", "profiles": r}
+                    for r in roles
+                ]
+            if vetting:
+                wf_p5["verification_document"] = f"CVs / experience proofs + {vetting}"
+
+        # Append grounded, distinct Ollama-discovered Collect / Prepare checklist items (ignoring raw GeM slots,
+        # hallucinated terms absent from source_lower, and canonical duplicates)
+        _RAW_GEM_SLOTS = {
+            "experience criteria", "bidder turnover", "certificate (requested in atc)",
+            "oem authorization certificate", "additional doc 1 (requested in atc)",
+            "additional doc 2 (requested in atc)", "additional doc 3 (requested in atc)",
+            "additional doc 4 (requested in atc)",
+            "additional doc 1", "additional doc 2", "additional doc 3", "additional doc 4",
+            "oem and quality certifications as per buyer's requirement",
+            "additional document as per the requirement",
+        }
+        _CANONICAL_GROUPS = (
+            ("turnover", "audited", "balance sheet"),
+            ("past experience", "work order", "completion cert"),
+            ("udyam", "msme", "startup"),
+            ("pan card", "gst registration", "incorporation", "pan/gst"),
+            ("malicious code",),
+            ("escalation matrix", "helpline"),
+            ("make in india", "mii"),
+            ("land border", "gtc clause 26"),
+            ("labour",),
+            ("price breakup", "financial bid"),
+            ("epbg", "performance security"),
+            ("non-blacklisting", "debarment"),
+            ("financial standing", "liquidation"),
+            ("oem authorization", "maf"),
+            ("signed & stamped scope of work", "sow every page"),
+        )
+
+        def _is_grounded_in_text(doc_low: str) -> bool:
+            if not source_lower:
+                return True
+            if "sap" in doc_low and "sap" not in source_lower:
+                return False
+            if "9001" in doc_low and "9001" not in source_lower:
+                return False
+            if "27001" in doc_low and "27001" not in source_lower:
+                return False
+            if re.search(r"\bnda\b|non-disclosure", doc_low) and not re.search(r"\bnda\b|non-disclosure", source_lower):
+                return False
+            if re.search(r"\beuc\b|end user certificate", doc_low) and not re.search(r"\beuc\b|end user", source_lower):
+                return False
+            if ("team cv" in doc_low or "resume" in doc_low) and not re.search(r"\bcv\b|\bcvs\b|resume|project manager|software developer|qa engineer", source_lower):
+                return False
+            return True
+
+        def _already_covered(doc_low: str, existing_list: List[Dict[str, Any]]) -> bool:
+            existing_joined = " | ".join((c.get("document_name") or "").lower() for c in existing_list)
+            if doc_low in existing_joined:
+                return True
+            for grp in _CANONICAL_GROUPS:
+                if any(tok in doc_low for tok in grp) and any(tok in existing_joined for tok in grp):
+                    return True
+            return False
+
+        checklist: List[Dict[str, Any]] = list(result.get("mandatory_documents_checklist") or [])
+        next_idx = len(checklist) + 1
+
+        for bucket_key, prep_cat, cover_label in (
+            ("documents_to_collect", "Collect", "Collect (External / OEM / Bank / Govt)"),
+            ("documents_to_prepare", "Prepare", "Prepare (Self-Declaration / Annexure)"),
+        ):
+            for doc_name in llm_insights.get(bucket_key) or []:
+                doc_clean = (doc_name or "").strip()
+                doc_low = doc_clean.lower()
+                if not doc_clean or doc_low in _RAW_GEM_SLOTS:
+                    continue
+                if not _is_grounded_in_text(doc_low) or _already_covered(doc_low, checklist):
+                    continue
+                checklist.append({
+                    "item_no": f"{next_idx:02d}",
+                    "cover": cover_label,
+                    "prep_category": prep_cat,
+                    "document_name": doc_clean,
+                    "requirement_type": "MANDATORY (LLM)",
+                    "clause_reference": "Extracted by Ollama from ATC / SoW",
+                    "details": doc_clean,
+                })
+                next_idx += 1
+
+        result["mandatory_documents_checklist"] = checklist
+        if "six_pillars" in result:
+            result["six_pillars"]["mandatory_checklist"] = checklist
+
+        # Enrich deliverables highlights when Excel BOQ is absent
+        hw_items = [str(x).strip() for x in (llm_insights.get("hardware_and_scope_items") or []) if str(x).strip()]
+        deliverables = result.get("deliverables_summary") or {}
+        if not deliverables.get("has_itemized_boq"):
+            if hw_items:
+                deliverables["equipment_highlights"] = hw_items[:15]
+            if llm_insights.get("scope_summary"):
+                deliverables["scope_overview"] = llm_insights["scope_summary"]
+            elif llm_insights.get("executive_summary"):
+                deliverables["scope_overview"] = llm_insights["executive_summary"]
+            result["deliverables_summary"] = deliverables
+
+        return result
+
+    @classmethod
     def analyze(
         cls,
         text: str,
         tender_id: str = "",
         title: str = "",
         organisation: str = "",
-        boq_content: Optional[str] = None
+        boq_content: Optional[str] = None,
+        use_llm: bool = True,
     ) -> Dict[str, Any]:
         """
         Runs comprehensive deep analysis on tender document text and optional BOQ.
+        Uses deterministic rules first and enriches with local Ollama LLM when enabled.
         """
         full_text = (text or "") + "\n" + (title or "") + "\n" + (organisation or "")
         lower_text = full_text.lower()
@@ -267,13 +860,17 @@ class TenderDeepAnalyzerService:
         pillar_6_checklist = cls._extract_mandatory_checklist(full_text, lower_text, local_res, msme_res, pillar_2_legal, pillar_3_finance, pillar_4_exp, pillar_5_workforce, pillar_1_certs)
 
         # Compute Overall Decision & Fit Verdict
-        verdict = cls._compute_verdict(msme_res, software_res, local_res, hardware_res, pillar_1_certs, pillar_2_legal)
+        verdict = cls._compute_verdict(
+            msme_res, software_res, local_res, hardware_res,
+            pillar_1_certs, pillar_2_legal, core_stats
+        )
 
-        return {
+        result: Dict[str, Any] = {
             "tender_id": tender_id or core_stats.get("tender_id", ""),
             "title": title or core_stats.get("title", ""),
             "organisation": organisation or core_stats.get("organisation", ""),
             "analyzed_at": core_stats.get("analyzed_at", ""),
+            "analysis_engine": "deterministic",
             "core_stats": core_stats,
             "overall_verdict": verdict,
             "deliverables_summary": deliverables_summary,
@@ -300,6 +897,68 @@ class TenderDeepAnalyzerService:
             "boq_items": boq_items[:200],
             "total_boq_count": len(boq_items)
         }
+
+        if use_llm and len((text or "").strip()) >= 80:
+            try:
+                from backend.services.ollama_service import OllamaService
+                if OllamaService.is_enabled():
+                    grounded_facts = {
+                        "Estimated Bid Value": core_stats.get("estimated_value"),
+                        "EMD Amount": core_stats.get("emd_amount"),
+                        "ePBG": core_stats.get("epbg_summary"),
+                        "Bid End Date": core_stats.get("due_date"),
+                        "Bid Opening Date": core_stats.get("opening_date"),
+                        "Consignee Address / Place": core_stats.get("consignee_address"),
+                        "Pre-Bid Date": core_stats.get("pre_bid_date"),
+                        "Pre-Bid Venue": core_stats.get("pre_bid_venue"),
+                        "MSE EMD Exempt": msme_res.get("emd_exempt"),
+                        "MSE Experience Relaxation": msme_res.get("mse_exp_relaxed"),
+                        "MSE Turnover Relaxation": msme_res.get("mse_turnover_relaxed"),
+                        "Mandatory Pre-Bid Meeting": core_stats.get("pre_bid_mandatory"),
+                        "Mandatory Site Visit": core_stats.get("site_visit_required"),
+                    }
+                    llm_insights = OllamaService.extract_structured_insights(
+                        text=full_text,
+                        tender_id=result["tender_id"],
+                        title=result["title"],
+                        organisation=result["organisation"],
+                        grounded_facts=grounded_facts,
+                    )
+                    if llm_insights:
+                        result = cls._merge_ollama_insights(result, llm_insights, source_lower=lower_text)
+
+                    # Pass 2 (Ollama-Primary BOQ): whenever no Excel/CSV was uploaded, run Ollama BOQ extraction
+                    # and prefer its structured items unless regex already extracted more rows cleanly.
+                    if not boq_content and len((text or "").strip()) >= 400:
+                        boq_llm = OllamaService.extract_boq_and_deliverables(
+                            text=full_text,
+                            title=result["title"],
+                            organisation=result["organisation"],
+                        )
+                        if boq_llm and boq_llm.get("deliverable_items"):
+                            parsed_boq = cls._normalize_llm_boq_items(boq_llm["deliverable_items"])
+                            existing_count = len(result.get("boq_items") or [])
+                            if parsed_boq and (len(parsed_boq) >= existing_count or existing_count <= 5):
+                                result["boq_items"] = parsed_boq[:200]
+                                result["total_boq_count"] = len(parsed_boq)
+                                rebuilt_deliv = cls._generate_deliverables_summary(
+                                    parsed_boq, result["title"], result["organisation"], full_text
+                                )
+                                if boq_llm.get("scope_headline"):
+                                    rebuilt_deliv["scope_headline"] = boq_llm["scope_headline"]
+                                if boq_llm.get("scope_overview"):
+                                    rebuilt_deliv["scope_overview"] = boq_llm["scope_overview"]
+                                result["deliverables_summary"] = rebuilt_deliv
+                                result["criteria_checks"]["hardware_scope"] = cls._analyze_hardware_scope(
+                                    full_text, lower_text, parsed_boq
+                                )
+                                result["criteria_checks"]["hardware_scope"]["deliverables_summary"] = rebuilt_deliv
+                                if result.get("analysis_engine") == "deterministic" and boq_llm.get("_model"):
+                                    result["analysis_engine"] = f"hybrid_ollama ({boq_llm['_model']})"
+            except Exception:
+                pass
+
+        return result
 
     # -------------------------------------------------------------
     # 6 Pillars Evaluation Methods
@@ -384,12 +1043,16 @@ class TenderDeepAnalyzerService:
         has_shops_act = bool(re.search(r"shops\s+(&|and)\s+commercial|establishment\s+act|गुमास्ता|gumasta", norm))
 
         if local_res.get("is_local_mandatory"):
-            jur = local_res.get("jurisdiction", "Local Municipal Area")
+            jur = local_res.get("jurisdiction", "Local Jurisdiction")
+            proof_note = local_res.get("office_proof_note") or "valid documentary evidence (e.g., utility bill, lease agreement, GST registration, or local trade/shop registration)"
             gumasta_scope = "MUNICIPAL_ALL_BIDDERS"
             gumasta_badge = "rose"
-            gumasta_title = f"Strict Municipal Office & Registration Mandate ({jur})"
-            gumasta_explanation = f"⚠️ CRITICAL BLOCKER: Buyer explicitly mandates that the Service Provider's office must be located within {jur}. Documents regarding the office must be submitted as valid Shop Registration / Gumasta document with a {jur} address. Out-of-city firms without an established office in {jur} are technically disqualified."
-            pvt_ltd_eligible_without_gumasta = False
+            gumasta_title = f"Strict Local Office Mandate ({jur})"
+            if local_res.get("gumasta_required"):
+                gumasta_explanation = f"⚠️ CRITICAL BLOCKER: Buyer explicitly mandates that the Service Provider's office must be located within {jur}. Documents regarding the office must be submitted as {proof_note} with a {jur} address. Out-of-jurisdiction firms without an established office in {jur} risk technical disqualification."
+            else:
+                gumasta_explanation = f"⚠️ CRITICAL BLOCKER: Buyer explicitly mandates an office in {jur}. Accepted documentary evidence per tender: {proof_note}. (Shop/Gumasta license is NOT specifically mandated unless chosen as proof; out-of-jurisdiction firms without an office in {jur} risk disqualification.)"
+            pvt_ltd_eligible_without_gumasta = not bool(local_res.get("gumasta_required"))
         elif has_shops_act and has_proprietorship:
             gumasta_scope = "SOLE_PROPRIETORSHIP_ONLY"
             gumasta_badge = "emerald"
@@ -475,27 +1138,43 @@ class TenderDeepAnalyzerService:
                 "hardware_excluded": hw_excluded
             })
         if not turnover_slabs:
-            # 1. Match turnover specifically requiring lakh/crore or >= 5 digits to avoid picking year counts like (For 3 Years)
+            # 1. Match turnover explicitly with lakh/crore or >= 5 digits so stray digits like "1." never match
             m_gen_to = re.search(
-                r"(?:minimum\s+average\s+annual\s+turnover|वार्षिक\s*वित्तीय\s*टर्नओवर|annual\s+turnover|turn\s*over).{0,120}?\b([\d,]+(?:\.\d+)?\s*(?:lakh|lac|crore|cr)(?:\s*\(s\))?)",
+                r"(?:minimum\s+(?:average\s+)?annual\s+turnover|वार्षिक\s*वित्तीय\s*टर्नओवर|annual\s+turnover|turn\s*over|minimum\s+turnover).{0,120}?\b([\d,]+(?:\.\d+)?\s*(?:lakh|lac|crore|cr)(?:\s*\(s\))?)",
                 text,
                 re.I | re.DOTALL
             )
             raw_to = m_gen_to.group(1).strip() if (m_gen_to and any(c.isdigit() for c in m_gen_to.group(1))) else ""
             if not raw_to:
-                m_gen_to2 = re.search(r"(?:annual\s+turnover|turn\s*over)[^\.\n]*?(?:rs\.?|inr|₹)?\s*([\d,]+(?:\.\d+)?\s*(?:lakh|crore|cr)?)", norm)
-                raw_to = m_gen_to2.group(1).strip() if (m_gen_to2 and any(c.isdigit() for c in m_gen_to2.group(1))) else "Check ATC / PDF"
+                m_gen_to2 = re.search(r"(?:annual\s+turnover|turn\s*over)[^\.\n]{0,60}?(?:rs\.?|inr|₹)\s*([\d,]{5,}(?:\.\d+)?|\d+(?:\.\d+)?\s*(?:lakh|lac|crore|cr))", norm)
+                raw_to = m_gen_to2.group(1).strip() if (m_gen_to2 and any(c.isdigit() for c in m_gen_to2.group(1))) else ""
 
-            turnover_display = f"₹ {raw_to}" if any(c.isdigit() for c in raw_to) else raw_to
+            each_fy = bool(re.search(r"in\s+each\s+(?:of\s+(?:the\s+)?(?:last|past)\s*\d+|financial\s+year|fy)", norm))
+            if raw_to and any(c.isdigit() for c in raw_to):
+                turnover_display = f"₹ {raw_to}"
+            elif msme_res.get("mse_turnover_relaxed"):
+                turnover_display = "Not Stipulated (MSE Exempt)"
+            else:
+                turnover_display = "Not Stipulated (Check ATC)"
+            to_desc = (
+                "Audited Balance Sheets, ITR & CA-certified statements in EACH of the last 3 financial years"
+                if each_fy
+                else ("MSE/Startup Relaxation Complete (Udyam/DPIIT waives turnover requirement)" if msme_res.get("mse_turnover_relaxed") and "Not Stipulated" in turnover_display else "CA Certified average annual turnover for prescribed 3 financial years with UDIN")
+            )
             turnover_slabs.append({
                 "tier": "General Bidder Criterion",
                 "annual_turnover": turnover_display,
-                "description": "CA Certified average annual turnover for prescribed 3 financial years with UDIN",
+                "description": to_desc,
                 "hardware_excluded": hw_excluded
             })
 
-        has_networth_mandate = "net-worth" in norm or "net worth" in norm or "positive net" in norm
-        net_worth_desc = "Positive net-worth as on March 31, 2025 OR March 31, 2026 as per audited balance sheet (Certified by CA with Registration No. & UDIN)" if has_networth_mandate else "Audited balance sheets for last 3 financial years"
+        has_networth_mandate = bool(re.search(r"\bnet[-\s]*worth\b|\bpositive\s+net\b", norm))
+        net_worth_mandate_label = "Positive Net Worth Mandatory" if has_networth_mandate else "Not Explicitly Mandated"
+        net_worth_desc = (
+            "Positive net-worth as on March 31, 2025 OR March 31, 2026 as per audited balance sheet (Certified by CA with Registration No. & UDIN)"
+            if has_networth_mandate
+            else "Audited balance sheets / ITRs required for last 3 financial years; no separate net-worth threshold specified."
+        )
 
         emd_amt = core_stats.get("emd_amount", "Check Document")
         fee_amt = core_stats.get("tender_fee", "Check Document")
@@ -504,9 +1183,10 @@ class TenderDeepAnalyzerService:
         return {
             "turnover_slabs": turnover_slabs,
             "hardware_turnover_excluded": hw_excluded,
-            "hardware_exclusion_rule": "Note: Turnover attributable to the sale/supply of hardware shall NOT be considered for evaluation of IT eligibility." if hw_excluded else "Hardware turnover may be included if combined supply-install.",
+            "hardware_exclusion_rule": "Note: Turnover attributable to the sale/supply of hardware shall NOT be considered for evaluation of IT eligibility." if hw_excluded else "Standard turnover rules apply per Bid/ATC.",
             "net_worth": {
-                "mandate": "Positive Net Worth Mandatory",
+                "required": has_networth_mandate,
+                "mandate": net_worth_mandate_label,
                 "description": net_worth_desc
             },
             "emd_details": {
@@ -539,32 +1219,72 @@ class TenderDeepAnalyzerService:
                 "date_window": "Work orders issued between 1st April 2022 and 31st March 2026"
             })
         if not exp_slabs:
+            # Check for explicit SoW experience value clauses (e.g. "Rs. 5 Lakh for a single order, or Two projects with Rs. 3 Lakh each")
+            m_sow_single = re.search(r"(?:rs\.?|₹)\s*([\d,\.]+\s*(?:lakh|lac|crore|cr))\s*for\s*a\s*single\s*order", norm)
+            m_sow_two = re.search(r"two\s*(?:projects|works|orders)[^\n\.]*?(?:rs\.?|₹)\s*([\d,\.]+\s*(?:lakh|lac|crore|cr))\s*each", norm)
+            m_yrs_exp = re.search(r"(?:years\s+of\s+past\s+experience\s+required[^\d\n]*|last\s+)(\d+)\s*(?:year|yr)s?", norm)
+            yrs_label = f"within past {m_yrs_exp.group(1)} years" if m_yrs_exp else "as prescribed in Bid/ATC"
+            has_sap_bts = bool(re.search(r"(?:bill\s+tracking\s+system|invoice\s+processing)[^\.\n]{0,80}\bsap\b|\bintegrated\s+with\s+sap\b", norm))
+            if m_sow_single or m_sow_two:
+                parts_req = []
+                if m_sow_single:
+                    parts_req.append(f"1 order ≥ ₹{m_sow_single.group(1).strip()}")
+                if m_sow_two:
+                    parts_req.append(f"2 orders ≥ ₹{m_sow_two.group(1).strip()} each")
+                req_text = " OR ".join(parts_req)
+                scope_type = "Similar goods, CCTV/IT surveillance, or maintenance services"
+            elif has_sap_bts:
+                req_text = "≥ 1 completed Bill Tracking / similar project integrated with SAP system"
+                scope_type = "Completed SAP-integrated software/BTS project (ongoing projects excluded; subject to physical verification)"
+            elif m_yrs_exp:
+                req_text = f"Minimum {m_yrs_exp.group(1)} years of past experience in similar services/projects"
+                scope_type = "Relevant similar completed contracts per Bid / ATC criteria"
+            else:
+                req_text = "Check Bid / ATC for specific completed project & value thresholds"
+                scope_type = "Relevant similar completed contracts per Bid / ATC"
             exp_slabs.append({
                 "tier": "General Track Record",
-                "requirement": "Past execution of 1 to 3 similar IT/CCTV/Infrastructure contracts of 40% - 80% bid value",
-                "scope_type": "Similar goods or software development and maintenance services",
-                "date_window": "Issued within past 3-5 years from bid due date"
+                "requirement": req_text,
+                "scope_type": scope_type,
+                "date_window": yrs_label
             })
 
-        eligible_clients = "Central Government, State Government, PSU, State IT Department or their undertakings/organizations in India."
+        eligible_clients = "Central Government, State Government, PSU, or Autonomous/Corporate clients per Bid ATC."
 
         hardware_cost_excluded = bool(re.search(r"hardware\s+components?\s+will\s+not\s+be\s+considered", norm))
         third_party_sw_excluded = bool(re.search(r"third\s+party\s+software|licensed\s+cost\s+base\s+product\s+is\s+not\s+considered", norm))
         clerical_staff_excluded = bool(re.search(r"deployment\s+of\s+specialized\s+technical\s+it\s+professionals\s+shall\s+not\s+include\s+computer\s+operators", norm))
+        ongoing_excluded = bool(re.search(r"ongoing\s+projects?\s+(?:shall|will)?\s*not\s+be\s+considered", norm))
+        has_annex_14_15 = "annexure-14" in norm or "annexure 14" in norm or "annexure-15" in norm
+
+        if has_annex_14_15:
+            submission_formats = [
+                "Annexure-14: Detailed Project Reference Format",
+                "Annexure-15: Summary Sheet of Maximum 10 Projects (evaluated in order of preference)",
+                "Document Proof: Work Order + Client Completion Certificate OR Work Order + Statutory Auditor / CA Certified Value Certificate"
+            ]
+        else:
+            submission_formats = [
+                "Work Order / Contract + Client Completion / Execution Certificate (with value & scope)",
+                "Self-Certified Invoices / Third-Party Inspection (TPI) Release Note (where permitted by ATC)"
+            ]
+
+        excl_parts = []
+        if hardware_cost_excluded or third_party_sw_excluded or clerical_staff_excluded:
+            excl_parts.append("Hardware supply, commercial third-party license sales, and non-technical staff are excluded from eligible IT project value.")
+        if ongoing_excluded:
+            excl_parts.append("Ongoing / incomplete projects are NOT considered; only completed projects qualify.")
 
         return {
             "experience_slabs": exp_slabs,
             "eligible_clients": eligible_clients,
-            "submission_formats": [
-                "Annexure-14: Detailed Project Reference Format",
-                "Annexure-15: Summary Sheet of Maximum 10 Projects (evaluated in order of preference)",
-                "Document Proof: Work Order + Client Completion Certificate OR Work Order + Statutory Auditor / CA Certified Value Certificate"
-            ],
+            "submission_formats": submission_formats,
             "exclusions": {
                 "hardware_excluded": hardware_cost_excluded,
                 "third_party_sw_excluded": third_party_sw_excluded,
                 "clerical_manpower_excluded": clerical_staff_excluded,
-                "details": "Hardware supply, commercial third-party license sales, and non-technical staff (Data Entry / Clerical) are strictly disallowed from eligible project value."
+                "ongoing_excluded": ongoing_excluded,
+                "details": " ".join(excl_parts) if excl_parts else "Verify client completion certificate and ongoing-project rules in ATC/SoW."
             }
         }
 
@@ -583,7 +1303,9 @@ class TenderDeepAnalyzerService:
         # Check whether this tender actually mandates IT software manpower / staffing
         manpower_profiles_count = sum(1 for it in boq_items if any(k in it.get("description", "").lower() for k in ("developer", "scripting", "full stack", "mobile application", "ui/ux", "designer", "tester", "qa", "dba", "cloud architect", "programmer", "software engineer")))
         has_explicit_roles = bool(re.search(r"\b(?:q1\s*[-–]\s*common\s+technical|q2\s*[-–]\s*it\s+support|q3\s*[-–]\s*ui|developer\s+profiles?|manpower\s+rate\s+schedule)\b", norm))
-        is_manpower_mandated = has_tier1_headcount or has_tier2_headcount or has_70_percent_rule or (manpower_profiles_count > 0) or has_explicit_roles
+        has_named_sw_roles = bool(re.search(r"(?:project\s+manager|database\s+(?:expert|admin|dba)|software\s+developer|qa\s+engineer)[^\.\n]{0,60}(?:exp|experience|cv|resume|year|yr)", norm))
+        has_police_vetting = bool(re.search(r"police\s+verification[^\.\n]{0,80}(?:aadhaar|pan|engineer|personnel|staff)", norm))
+        is_manpower_mandated = has_tier1_headcount or has_tier2_headcount or has_70_percent_rule or (manpower_profiles_count > 0) or has_explicit_roles or has_named_sw_roles
 
         # Check whether tender mandates dedicated on-site engineer / resident engineer (e.g. Clause 7 Site Engineer)
         has_site_engineer = (
@@ -619,6 +1341,46 @@ class TenderDeepAnalyzerService:
                     }
                 ],
                 "total_manpower_profiles_in_boq": 1
+            }
+
+        if has_named_sw_roles and not (has_tier1_headcount or has_tier2_headcount or has_70_percent_rule or has_explicit_roles):
+            detected_roles = []
+            for label, pat in (
+                ("Project Manager", r"project\s+manager\s*(?:\(([^)]+)\))?"),
+                ("Database Expert / DBA", r"database\s+(?:experts?|admins?|administrator)\s*(?:\(([^)]+)\))?"),
+                ("Software Developer", r"software\s+developers?\s*(?:\(([^)]+)\))?"),
+                ("QA Engineer", r"qa\s+engineers?\s*(?:\(([^)]+)\))?"),
+            ):
+                m_role = re.search(pat, norm)
+                if m_role:
+                    exp_txt = m_role.group(1).strip() if m_role.group(1) else "Experience & CV required"
+                    detected_roles.append({
+                        "code": label,
+                        "qualifications": f"CV & experience proof required ({exp_txt})",
+                        "profiles": label
+                    })
+            vetting_note = " Police Verification Certificate + Aadhaar/PAN required for deployed engineers." if has_police_vetting else ""
+            return {
+                "manpower_mandated": True,
+                "badge": "teal",
+                "title": "Dedicated Project Team CVs & Security Vetting Mandated",
+                "explanation": f"Tender mandates CVs/experience proofs for named technical project roles.{vetting_note}",
+                "headcount_slabs": [
+                    {
+                        "tier": "Mandated Project Roles",
+                        "headcount": f"{len(detected_roles)} Named Technical Roles",
+                        "scope": "Project delivery, DB administration, software development & QA"
+                    }
+                ],
+                "verification_document": "CVs & experience proofs in Technical Bid" + (" + Police Verification & Aadhaar/PAN pre-deployment" if has_police_vetting else ""),
+                "mmr_70_percent_rule": {
+                    "mandated": False,
+                    "badge": "emerald",
+                    "title": "Standard Labour & Security Vetting Compliance",
+                    "explanation": "Police Verification + Aadhaar/PAN and statutory labour compliance." if has_police_vetting else "Standard statutory compliance with minimum wages and Labour Codes."
+                },
+                "resource_qualifications": detected_roles,
+                "total_manpower_profiles_in_boq": len(detected_roles)
             }
 
         if not is_manpower_mandated:
@@ -712,8 +1474,8 @@ class TenderDeepAnalyzerService:
     ) -> List[Dict[str, Any]]:
         """Pillar 6: Constructs comprehensive Cover 1 & Cover 2 Mandatory Checklist including all 15 Annexures."""
         norm = re.sub(r"\s+", " ", lower)
-        is_lic_nashik = ("lic" in norm or "life insurance corporation" in norm) and ("nashik" in norm or "jalgaon" in norm or "dhule" in norm)
-        is_risl = ("risl" in norm or "rajcomp" in norm or "f4.15" in norm or "rajasthan" in norm) and not any(k in norm for k in ("defence", "hqids", "navy", "military", "mod", "visakhapatnam", "lic", "financial services"))
+        is_lic_nashik = bool(re.search(r"\blic\b|life\s+insurance\s+corporation", norm)) and any(k in norm for k in ("nashik", "jalgaon", "dhule"))
+        is_risl = ("risl" in norm or "rajcomp" in norm or "f4.15" in norm or "rajasthan" in norm) and not any(k in norm for k in ("defence", "hqids", "navy", "military", "mod", "visakhapatnam", "financial services")) and not is_lic_nashik
 
         if is_lic_nashik:
             return [
@@ -884,104 +1646,374 @@ class TenderDeepAnalyzerService:
 
         # Standard GeM / Central Govt / Defence Tender Checklist (When NOT RISL)
         if not is_risl:
+            lower_norm = re.sub(r"\s+", " ", lower)
+            core_stats = cls._extract_core_stats(text, "", "", "")
+
+            to_waived = bool(msme_res.get("mse_turnover_relaxed") and not msme_res.get("mse_turnover_partial"))
             checklist.append({
                 "item_no": f"{idx:02d}",
-                "cover": "Cover 1 (Technical Bid)",
-                "document_name": "CA Certified Annual Turnover Certificate (Last 3 FYs)",
-                "requirement_type": "MANDATORY (or MSE/Startup Exemption)",
-                "clause_reference": "GeM Bid Details - Bidder Turnover",
-                "details": f"Chartered Accountant certified turnover certificate with valid UDIN for last 3 financial years (Min average annual turnover: {finance_res.get('turnover_slabs', [{}])[0].get('annual_turnover', '₹ 10 Lakh')})."
+                "cover": "Collect (CA / Audited Accounts)",
+                "prep_category": "Collect",
+                "document_name": "Audited Balance Sheets & CA Certified Turnover Certificate (Last 3 FYs)",
+                "requirement_type": "EXEMPT FOR MSE (Upload Udyam)" if to_waived else "MANDATORY (or MSE Exemption if eligible)",
+                "clause_reference": "GeM Bid Details - Bidder Turnover & ATC",
+                "details": (
+                    "MSE Turnover Relaxation = Complete: Upload Valid Udyam Certificate to claim full turnover exemption."
+                    if to_waived
+                    else f"Audited annual accounts & CA turnover certificate with UDIN for last 3 FYs (Min prescribed: {finance_res.get('turnover_slabs', [{}])[0].get('annual_turnover', 'Check Bid Doc')})."
+                )
             })
             idx += 1
 
+            exp_waived = bool(msme_res.get("mse_exp_relaxed"))
             checklist.append({
                 "item_no": f"{idx:02d}",
-                "cover": "Cover 1 (Technical Bid)",
-                "document_name": "Past Experience Contracts & Completion Certificates",
-                "requirement_type": "MANDATORY (or MSE/Startup Exemption)",
+                "cover": "Collect (Govt / PSU Clients)",
+                "prep_category": "Collect",
+                "document_name": "Past Experience Contracts & Client Completion Certificates",
+                "requirement_type": "EXEMPT FOR MSE (Upload Udyam)" if exp_waived else "MANDATORY",
                 "clause_reference": "GeM Bid Details - Past Experience",
-                "details": "Copies of relevant contracts / work orders and client completion certificates showing at least 2 years experience in similar CCTV / IT services with Central/State Govt or PSUs."
+                "details": (
+                    "MSE Experience Relaxation = Complete: Upload Valid Udyam Certificate (or Work Orders if also held)."
+                    if exp_waived
+                    else "Work orders / contracts and execution certificates or self-certified invoices proving required similar-work experience."
+                )
             })
             idx += 1
 
-            if local_res.get("is_local_mandatory"):
+            if core_stats.get("site_visit_required"):
+                proof_txt = "with signed & stamped inspection proof from buyer" if core_stats.get("site_visit_proof_required") else "before bidding"
                 checklist.append({
                     "item_no": f"{idx:02d}",
-                    "cover": "Cover 1 (Technical Bid)",
+                    "cover": "Collect (Buyer / On-Site Visit)",
+                    "prep_category": "Collect",
+                    "document_name": "Pre-Bid Site Inspection / Visit Certificate (Signed & Stamped)",
+                    "requirement_type": "MANDATORY (Hard Disqualifier)",
+                    "clause_reference": "Scope of Work - Site Inspection Clause",
+                    "details": f"Must physically inspect the site & control center {proof_txt} and upload proof on portal."
+                })
+                idx += 1
+
+            if local_res.get("is_local_mandatory"):
+                proof_note = local_res.get("office_proof_note") or "GST Registration / Utility Bill / Lease Agreement / Local Registration"
+                checklist.append({
+                    "item_no": f"{idx:02d}",
+                    "cover": "Collect (Local Office Proof)",
+                    "prep_category": "Collect",
                     "document_name": f"Documentary Evidence of Local Office in {local_res.get('jurisdiction')}",
                     "requirement_type": "MANDATORY (Strict Location Blocker)",
+                    "clause_reference": "Buyer Added ATC / SoW Eligibility",
+                    "details": f"Valid proof of office in {local_res.get('jurisdiction')}: {proof_note}."
+                })
+                idx += 1
+
+            if re.search(r"oem\s+authorization|manufacturer\s+authorization|\bmaf\b|back[-\s]*to[-\s]*back\s+oem", lower_norm):
+                is_conditional_maf = bool(re.search(r"in\s+case\s+of\s+authori[sz]ed\s+distributor|if\s+the\s+bidder\s+is\s+(?:not\s+an\s+oem|a\s+reseller)", lower_norm))
+                checklist.append({
+                    "item_no": f"{idx:02d}",
+                    "cover": "Collect (From OEM)",
+                    "prep_category": "Collect",
+                    "document_name": "OEM Authorization Certificate (MAF) — Conditional on Distributor/Reseller" if is_conditional_maf else "Bid-Specific OEM Authorization Certificate (MAF) & Back-to-Back Support",
+                    "requirement_type": "CONDITIONAL (If Authorised Distributor)" if is_conditional_maf else "MANDATORY",
+                    "clause_reference": "GeM p.1 & SoW / ATC OEM Clause",
+                    "details": (
+                        "Required if quoting as an Authorised Distributor / service provider (submit OEM name, designation, address, email & phone)."
+                        if is_conditional_maf
+                        else "Bid-specific Manufacturer Authorization Certificate (MAF) and back-to-back OEM warranty/care-pack support undertaking."
+                    )
+                })
+                idx += 1
+
+            # Corporate ISO / STQC Certifications (needed in GeM / Central PSU path too!)
+            if certs_res.get("iso_9001", {}).get("required"):
+                checklist.append({
+                    "item_no": f"{idx:02d}",
+                    "cover": "Collect (Certifications)",
+                    "prep_category": "Collect",
+                    "document_name": "Valid ISO 9001:2015 Certificate (QMS)",
+                    "requirement_type": "MANDATORY",
+                    "clause_reference": "Qualification / ATC Certifications",
+                    "details": "Valid certified copy of ISO 9001:2015 Quality Management System certificate."
+                })
+                idx += 1
+
+            if certs_res.get("iso_27001", {}).get("required"):
+                checklist.append({
+                    "item_no": f"{idx:02d}",
+                    "cover": "Collect (Certifications)",
+                    "prep_category": "Collect",
+                    "document_name": "Valid ISO/IEC 27001:2013 (or higher) Certificate (ISMS)",
+                    "requirement_type": "MANDATORY",
+                    "clause_reference": "Qualification / ATC Certifications",
+                    "details": "Valid copy of ISO/IEC 27001 Information Security Management System certificate."
+                })
+                idx += 1
+
+            if certs_res.get("iso_20000_1", {}).get("required"):
+                checklist.append({
+                    "item_no": f"{idx:02d}",
+                    "cover": "Collect (Certifications)",
+                    "prep_category": "Collect",
+                    "document_name": "Valid ISO/IEC 20000-1 Certificate (IT Service Management)",
+                    "requirement_type": "MANDATORY",
+                    "clause_reference": "Qualification / ATC Certifications",
+                    "details": "Valid copy of ISO/IEC 20000-1 certificate."
+                })
+                idx += 1
+
+            if certs_res.get("cmmi", {}).get("required"):
+                checklist.append({
+                    "item_no": f"{idx:02d}",
+                    "cover": "Collect (Certifications)",
+                    "prep_category": "Collect",
+                    "document_name": f"Valid {certs_res.get('cmmi', {}).get('level', 'CMMI Level 3+')} Certificate",
+                    "requirement_type": "MANDATORY",
+                    "clause_reference": "Qualification / ATC Certifications",
+                    "details": "Online verifiable CMMI appraisal certificate."
+                })
+                idx += 1
+
+            if workforce_res.get("manpower_mandated"):
+                checklist.append({
+                    "item_no": f"{idx:02d}",
+                    "cover": "Collect (HR / Team CVs)",
+                    "prep_category": "Collect",
+                    "document_name": "Team CVs, Experience Proofs & Security Vetting",
+                    "requirement_type": "MANDATORY",
+                    "clause_reference": "Manpower / Qualification Criteria",
+                    "details": f"{workforce_res.get('explanation', 'CVs and qualification proofs for mandated roles.')}"
+                })
+                idx += 1
+
+            if core_stats.get("epbg_required"):
+                checklist.append({
+                    "item_no": f"{idx:02d}",
+                    "cover": "Prepare (Post-Award Security)",
+                    "prep_category": "Prepare",
+                    "document_name": f"{core_stats.get('epbg_summary', 'ePBG')} Performance Security Undertaking",
+                    "requirement_type": "MANDATORY",
+                    "clause_reference": "GeM Bid Details - ePBG Clause",
+                    "details": f"Formal undertaking agreeing to furnish Performance Security ({core_stats.get('epbg_summary', 'as stipulated')}) upon contract award."
+                })
+                idx += 1
+
+            if msme_res.get("emd_exempt") or "udyam" in lower_norm or "mse purchase preference" in lower_norm:
+                checklist.append({
+                    "item_no": f"{idx:02d}",
+                    "cover": "Collect (Govt / Udyam)",
+                    "prep_category": "Collect",
+                    "document_name": "Valid Udyam Registration Certificate (MSE / Startup)",
+                    "requirement_type": "MANDATORY FOR EXEMPTION",
+                    "clause_reference": "EMD Exemption / MSE Preference Clause",
+                    "details": "Valid Udyam Certificate for EMD exemption / MSE purchase preference (check if partial or state-restricted)."
+                })
+                idx += 1
+
+            if re.search(r"\bsolvency\b|शॉलवेन्सी", text, re.I):
+                checklist.append({
+                    "item_no": f"{idx:02d}",
+                    "cover": "Collect (From Bank)",
+                    "prep_category": "Collect",
+                    "document_name": "Bank Solvency Certificate",
+                    "requirement_type": "MANDATORY",
                     "clause_reference": "Buyer Added ATC",
-                    "details": f"Valid document proving physical and operational office within {local_res.get('jurisdiction')} (GST Registration / Shop & Commercial Establishment Certificate / Trade License)."
+                    "details": "Bank Solvency Certificate (check if required to be dated after tender publication date)."
+                })
+                idx += 1
+
+            if re.search(r"signed\s+and\s+stamped\s+on\s+(?:each|every)\s+page|compliance\s+report\s+for\s+(?:the\s+)?(?:sow|scope\s+of\s+work)|compliance\s*\(\s*y\s*/\s*n\s*\)", lower_norm):
+                checklist.append({
+                    "item_no": f"{idx:02d}",
+                    "cover": "Prepare (SoW & Technical Compliance)",
+                    "prep_category": "Prepare",
+                    "document_name": "Signed & Stamped Scope of Work (Every Page) & Technical Compliance (Y/N)",
+                    "requirement_type": "MANDATORY",
+                    "clause_reference": "Buyer Added ATC / Scope of Work",
+                    "details": "Duly completed Compliance Report (Y/N tables) plus entire Scope of Work signed and stamped on every page mentioning Bid Number."
+                })
+                idx += 1
+
+            if re.search(r"non[-\s]*black\s*list|नॉन\s*ब्लैक\s*लिस्ट|debar", text, re.I):
+                checklist.append({
+                    "item_no": f"{idx:02d}",
+                    "cover": "Prepare (Letterhead)",
+                    "prep_category": "Prepare",
+                    "document_name": "Non-Blacklisting / Non-Debarment Undertaking",
+                    "requirement_type": "MANDATORY",
+                    "clause_reference": "Buyer Added ATC",
+                    "details": "Signed declaration on company letterhead confirming bidder is not blacklisted or debarred."
+                })
+                idx += 1
+
+            if re.search(r"bidder\s+financial\s+standing|liquidation|receivership", lower_norm):
+                checklist.append({
+                    "item_no": f"{idx:02d}",
+                    "cover": "Prepare (Letterhead)",
+                    "prep_category": "Prepare",
+                    "document_name": "Bidder Financial Standing Undertaking (Non-Liquidation)",
+                    "requirement_type": "MANDATORY",
+                    "clause_reference": "Buyer Added ATC - Financial Standing",
+                    "details": "Undertaking confirming bidder is not under liquidation, court receivership, or bankruptcy."
+                })
+                idx += 1
+
+            if re.search(r"malicious\s+code", lower_norm):
+                checklist.append({
+                    "item_no": f"{idx:02d}",
+                    "cover": "Prepare (Letterhead)",
+                    "prep_category": "Prepare",
+                    "document_name": "Malicious Code Certificate",
+                    "requirement_type": "MANDATORY",
+                    "clause_reference": "Buyer Added ATC - Malicious Code",
+                    "details": "Declaration certifying offered hardware/software contains no embedded malicious code."
+                })
+                idx += 1
+
+            if re.search(r"escalation\s+matrix|dedicated\s*/?\s*toll\s*free", lower_norm):
+                checklist.append({
+                    "item_no": f"{idx:02d}",
+                    "cover": "Prepare (Letterhead)",
+                    "prep_category": "Prepare",
+                    "document_name": "Service Support Escalation Matrix & Helpline Details",
+                    "requirement_type": "MANDATORY",
+                    "clause_reference": "Buyer Added ATC - Service & Support",
+                    "details": "Telephone escalation matrix, support team address/contacts, and dedicated/toll-free complaint contact details."
+                })
+                idx += 1
+
+            if re.search(r"non[-\s]*disclosure\s+agreement|\bnda\b", lower_norm):
+                checklist.append({
+                    "item_no": f"{idx:02d}",
+                    "cover": "Prepare (Post-Award Contract)",
+                    "prep_category": "Prepare",
+                    "document_name": "Non-Disclosure Agreement (NDA) — Post-Award",
+                    "requirement_type": "MANDATORY (POST-AWARD)",
+                    "clause_reference": "Buyer Added ATC / NDA Document",
+                    "details": "Executed Non-Disclosure Agreement required from the Successful Bidder upon contract award."
+                })
+                idx += 1
+
+            if re.search(r"end\s+user\s+certificate|\beuc\b", lower_norm):
+                checklist.append({
+                    "item_no": f"{idx:02d}",
+                    "cover": "Prepare (Post-Award Form)",
+                    "prep_category": "Prepare",
+                    "document_name": "End User Certificate (EUC) in Buyer Format",
+                    "requirement_type": "MANDATORY (POST-AWARD)",
+                    "clause_reference": "Buyer Added ATC - EUC Clause",
+                    "details": "End User Certificate prepared strictly in Buyer prescribed format (alongside Consignee GST invoice)."
+                })
+                idx += 1
+
+            if re.search(r"annexure\s*[-\s]*a\b|annexure\s*[-\s]*b\b", lower_norm):
+                checklist.append({
+                    "item_no": f"{idx:02d}",
+                    "cover": "Prepare (Bid Forms)",
+                    "prep_category": "Prepare",
+                    "document_name": "Filled & Signed Buyer Annexures (Annexure-A / Annexure-B)",
+                    "requirement_type": "MANDATORY",
+                    "clause_reference": "Scope of Work Annexures",
+                    "details": "Completed local office / back-to-back OEM support tables and itemized price breakup sheets."
+                })
+                idx += 1
+
+            if re.search(r"ce,\s*fcc,\s*bis|ik10|ip66|nema\s*4x|technical\s+datasheets", lower_norm):
+                checklist.append({
+                    "item_no": f"{idx:02d}",
+                    "cover": "Collect (OEM / Certifications)",
+                    "prep_category": "Collect",
+                    "document_name": "Replacement Camera Compliance Certs (CE, FCC, BIS, IK10, IP66/67, NEMA 4X, STQC) & Datasheets",
+                    "requirement_type": "MANDATORY (Liable for Rejection)",
+                    "clause_reference": "ATC Certifications & Datasheets Clause",
+                    "details": "Competent-authority certificates + technical datasheets for offered replacement cameras."
+                })
+                idx += 1
+
+            if re.search(r"within\s+twenty[-\s]*four\s*\(24\)\s*hours|within\s+24\s*hours[^\.\n]{0,60}(?:complaint|technical\s+representative)", lower_norm):
+                checklist.append({
+                    "item_no": f"{idx:02d}",
+                    "cover": "Prepare (Letterhead)",
+                    "prep_category": "Prepare",
+                    "document_name": "24-Hr On-Site Technical Support & Repair SLA Undertaking",
+                    "requirement_type": "MANDATORY",
+                    "clause_reference": "ATC Response & Resolution Clause",
+                    "details": "Written undertaking confirming a qualified technical representative within 24 hours and repair within subsequent 24 hours."
+                })
+                idx += 1
+
+            if re.search(r"indian\s+origin|chinese\s+origin\s+shall\s+not\s+be\s+accepted", lower_norm):
+                checklist.append({
+                    "item_no": f"{idx:02d}",
+                    "cover": "Prepare (Letterhead)",
+                    "prep_category": "Prepare",
+                    "document_name": "Indian Origin / Non-Chinese Equipment Compliance Declaration",
+                    "requirement_type": "MANDATORY",
+                    "clause_reference": "ATC Local Content / Country of Origin",
+                    "details": "Declaration that all replacement items are of Indian origin and no Chinese-origin products are offered."
+                })
+                idx += 1
+
+            if re.search(r"minimum\s+stock\s+of\s+specified\s+spare\s+parts|bullet\s+cameras,\s*1\s+nvr", lower_norm):
+                checklist.append({
+                    "item_no": f"{idx:02d}",
+                    "cover": "Prepare (Post-Award Spares)",
+                    "prep_category": "Prepare",
+                    "document_name": "On-Site Minimum Spares Stock Letterhead Declaration (Upon Award)",
+                    "requirement_type": "MANDATORY (POST-AWARD)",
+                    "clause_reference": "SoW Minimum Spares Clause",
+                    "details": "Formal declaration on company letterhead upon award confirming on-site spares stock (e.g. 3 Bullet Cameras, 1 NVR, 2 SFP Modules, 3 PoE Switches)."
+                })
+                idx += 1
+
+            if "make in india" in lower_norm or "mii compliance" in lower_norm or "mii purchase preference" in lower_norm:
+                checklist.append({
+                    "item_no": f"{idx:02d}",
+                    "cover": "Prepare (Letterhead)",
+                    "prep_category": "Prepare",
+                    "document_name": "Make in India (MII) Local Content Self-Certification",
+                    "requirement_type": "MANDATORY",
+                    "clause_reference": "MII Compliance Clause",
+                    "details": "Self-declaration / OEM certificate of local value addition % as per Public Procurement (Preference to Make in India) Order."
                 })
                 idx += 1
 
             checklist.append({
                 "item_no": f"{idx:02d}",
-                "cover": "Cover 1 (Technical Bid)",
-                "document_name": "5% ePBG Performance Security Undertaking",
+                "cover": "Prepare (Letterhead)",
+                "prep_category": "Prepare",
+                "document_name": "Land Border Sharing (GeM GTC Clause 26) & Labour Law Undertaking",
                 "requirement_type": "MANDATORY",
-                "clause_reference": "GeM Bid Details - ePBG Clause",
-                "details": "Formal undertaking agreeing to furnish 5.00% Performance Bank Guarantee (ePBG) from State Bank of India or Scheduled Commercial Bank valid for 14 months upon award."
+                "clause_reference": "GeM GTC Clause 26 & Labour Codes",
+                "details": "Signed undertaking declaring compliance with GFR Rule 144(xi) Land Border restrictions and applicable Labour Codes."
             })
             idx += 1
 
             checklist.append({
                 "item_no": f"{idx:02d}",
-                "cover": "Cover 1 (Technical Bid)",
-                "document_name": "Valid Udyam Registration Certificate (MSE / Startup)",
-                "requirement_type": "MANDATORY FOR EXEMPTION",
-                "clause_reference": "MSE Purchase Preference Clause",
-                "details": "Valid Udyam Certificate for claiming Turnover & Experience exemptions and 15% MSE purchase preference on GeM."
+                "cover": "Collect (Company Tax / KYC)",
+                "prep_category": "Collect",
+                "document_name": "PAN Card, Certificate of Incorporation & GST Registration",
+                "requirement_type": "MANDATORY",
+                "clause_reference": "General Evaluation / Tax KYC",
+                "details": "Copy of PAN Card, MCA Certificate of Incorporation, active GSTIN registration certificate, and latest GST filings / ITRs."
             })
             idx += 1
 
+            excel_m = re.search(r"([A-Za-z0-9_\-]+\.xlsx?)", text, re.I)
+            price_breakup_needed = bool(re.search(r"financial\s+document\s+indicating\s+price\s+breakup\s+required\s*[:\|]?\s*yes", lower_norm)) or bool(excel_m)
+            fin_detail = (
+                f"Submit GeM price bid + upload filled `{excel_m.group(1)}` / itemized price breakup sheet."
+                if excel_m
+                else ("Submit GeM price bid + itemized financial price breakup PDF/sheet." if price_breakup_needed else "Total contract value submitted online through GeM price bid portal.")
+            )
             checklist.append({
                 "item_no": f"{idx:02d}",
-                "cover": "Cover 1 (Technical Bid)",
-                "document_name": "Make in India (MII) Local Content Self-Certification",
+                "cover": "Prepare (Financial Bid)",
+                "prep_category": "Prepare",
+                "document_name": f"GeM Financial Bid & Price Breakup ({excel_m.group(1)})" if excel_m else "GeM Online Financial Bid / Price Breakup",
                 "requirement_type": "MANDATORY",
-                "clause_reference": "MII Compliance Clause",
-                "details": "Self-declaration of local value addition percentage as per Public Procurement (Preference to Make in India) Order."
-            })
-            idx += 1
-
-            checklist.append({
-                "item_no": f"{idx:02d}",
-                "cover": "Cover 1 (Technical Bid)",
-                "document_name": "Land Border Sharing Undertaking (GeM GTC Clause 26)",
-                "requirement_type": "MANDATORY",
-                "clause_reference": "GeM GTC Clause 26",
-                "details": "Signed undertaking declaring bidder compliance with Rule 144(xi) of GFR regarding countries sharing land border with India."
-            })
-            idx += 1
-
-            checklist.append({
-                "item_no": f"{idx:02d}",
-                "cover": "Cover 1 (Technical Bid)",
-                "document_name": "Compliance to Technical Specifications & Scope of Work",
-                "requirement_type": "MANDATORY",
-                "clause_reference": "Technical Specifications & SOW",
-                "details": "Unconditional acceptance of Scope of Work, round-the-clock Site Engineer deployment, and maintenance of recommended on-site spare inventory."
-            })
-            idx += 1
-
-            checklist.append({
-                "item_no": f"{idx:02d}",
-                "cover": "Cover 1 (Technical Bid)",
-                "document_name": "PAN Card & Valid GST Registration Certificate",
-                "requirement_type": "MANDATORY",
-                "clause_reference": "General Evaluation",
-                "details": "Self-attested copy of PAN Card and active GSTIN registration with recent GSTR filings."
-            })
-            idx += 1
-
-            checklist.append({
-                "item_no": f"{idx:02d}",
-                "cover": "Cover 2 (Financial Bid)",
-                "document_name": "GeM Online Financial Bid Submission",
-                "requirement_type": "MANDATORY",
-                "clause_reference": "Cover 2 - Price Bid",
-                "details": "Total contract value submitted online through GeM price bid portal."
+                "clause_reference": "Price Bid / Excel Upload",
+                "details": fin_detail
             })
             return checklist
 
@@ -1252,14 +2284,31 @@ class TenderDeepAnalyzerService:
         if "emd exemption: yes" in lower or "emd exemption allowed: yes" in lower:
             emd_exempt = True
 
-        exp_turnover_relaxed = bool(re.search(r"(?:experience|turnover)[^\.\n]*?(?:relaxation|exempt)[^\.\n]*?(?:mse|msme|startup)|(?:mse|startup)\s+relaxation\s+for\s+years", lower))
+        # Detect Partial vs Complete relaxations cleanly for Experience vs Turnover separately
+        partial_turnover = re.search(r"mse\s+relaxation\s+for\s+turnover\s*[:\|]?\s*yes\s*\|\s*partial(?:\s*\|\s*([^\n]+))?", lower)
+        partial_startup_exp = re.search(r"startup\s+relaxation\s+for\s+years\s+of\s+experience\s*[:\|]?\s*yes\s*\|\s*partial(?:\s*\|\s*([^\n]+))?", lower)
+        mse_exp_no = bool(re.search(r"mse\s+relaxation\s+for\s+years\s+of\s+experience[^\n]*?\bno\b", lower))
+        mse_exp_yes = bool(re.search(r"mse\s+relaxation\s+for\s+years\s*(?:of\s*)?experience[^\n]*?\byes\b", lower)) and not mse_exp_no
+        mse_turnover_yes = bool(
+            re.search(r"mse\s+relaxation\s+for\s+(?:years\s+of\s+experience\s+and\s+)?turnover[^\n]*?\byes\b", lower)
+            or partial_turnover
+        ) and not bool(re.search(r"mse\s+relaxation\s+for\s+(?:years\s+of\s+experience\s+and\s+)?turnover[^\n]*?\bno\b", lower))
+        exp_turnover_relaxed = bool(
+            mse_turnover_yes
+            or re.search(r"(?:turnover)[^\.\n]{0,60}(?:relaxation|exempt)[^\.\n]{0,60}(?:mse|msme)", lower)
+        )
 
         return {
             "emd_exempt": emd_exempt,
             "is_state_restricted": is_state_restricted,
             "state_name": state_name,
+            "mse_exp_relaxed": mse_exp_yes,
+            "mse_turnover_relaxed": mse_turnover_yes,
             "exp_turnover_relaxed": exp_turnover_relaxed,
-            "badge": "amber" if is_state_restricted else ("emerald" if emd_exempt else "rose")
+            "mse_turnover_partial": partial_turnover.group(1).strip() if partial_turnover and partial_turnover.group(1) else ("Partial" if partial_turnover else None),
+            "startup_exp_partial": partial_startup_exp.group(1).strip() if partial_startup_exp and partial_startup_exp.group(1) else ("Partial" if partial_startup_exp else None),
+            "mse_experience_denied": mse_exp_no,
+            "badge": "amber" if (is_state_restricted or partial_turnover or partial_startup_exp) else ("emerald" if emd_exempt else "rose")
         }
 
     @classmethod
@@ -1268,18 +2317,23 @@ class TenderDeepAnalyzerService:
         onvif_required = bool(re.search(r"\bonvif\b|\bonvif\s+profile\s+[sgtm]\b", lower))
 
         stqc_bidder_mandate = bool(re.search(r"(?:bidder|oem|firm|vendor)\s+(?:must|shall|should|to)\s+(?:possess|hold|have|submit|provide)\s+(?:valid\s+)?stqc", lower))
+        stqc_hardware_camera = bool(re.search(r"(?:replacement\s+(?:cctv\s+)?cameras?|cctv\s+cameras?|ce,\s*fcc,\s*bis|ik10|ip66|nema\s*4x)[^\.\n]{0,120}stqc", lower))
         stqc_software_audit = bool(re.search(r"\bstqc\s+audit|\bcompliance\s+(?:with|to)\s+stqc|\bstqc\s+guidelines|\bstqc\s+testing|\bstqc\s+report", lower))
         stqc_general = bool(re.search(r"\bstqc\b|standardisation\s+testing\s+and\s+quality", lower))
 
-        stqc_required = stqc_bidder_mandate or stqc_software_audit or stqc_general
+        stqc_required = stqc_bidder_mandate or stqc_hardware_camera or stqc_software_audit or stqc_general
         if stqc_bidder_mandate:
             stqc_label = "STQC Mandatory (Hard Blocker)"
             stqc_badge = "rose"
             stqc_detail = "STQC certification is strictly mandated for the bidder/OEM in technical criteria."
-        elif stqc_software_audit or stqc_general:
-            stqc_label = "STQC Audit Compliance"
+        elif stqc_hardware_camera:
+            stqc_label = "Camera Certs & STQC Required"
             stqc_badge = "amber"
-            stqc_detail = "Application/deliverables must comply with STQC audit standards / pass security testing prior to go-live."
+            stqc_detail = "Replacement CCTV cameras must comply with CE, FCC, BIS, IK10, IP66/IP67, NEMA 4X & STQC certification/testing (submit certificates + technical datasheets)."
+        elif stqc_software_audit or stqc_general:
+            stqc_label = "STQC Audit / Testing Compliance"
+            stqc_badge = "amber"
+            stqc_detail = "Offered system/deliverables must comply with STQC certification/testing standards wherever applicable."
         else:
             stqc_label = "None Required"
             stqc_badge = "emerald"
@@ -1351,15 +2405,156 @@ class TenderDeepAnalyzerService:
         }
 
     @classmethod
+    def _extract_consignee_and_prebid(cls, text: str, norm: str) -> Dict[str, str]:
+        """Extracts actual Consignee Address / Place of Tender and Pre-Bid Date & Venue (never Ministry name)."""
+        def _clean_place(val: str) -> str:
+            c = re.sub(r"\*+", "", val or "").strip(" ,|-:")
+            c = re.sub(r"\s+", " ", c).strip()
+            if not c or c.lower() in ("n/a", "na", "nil", "none") or c.lower().startswith(("ministry", "department", "central", "government of")):
+                return ""
+            return c
+
+        gem_state_m = re.search(r"ministry\s*/\s*state\s+name\s*[:\|\s]+([A-Za-z &]+?)(?:\n|\||$)", text, re.I)
+        gem_state = _clean_place(gem_state_m.group(1) if gem_state_m else "")
+
+        gem_office_m = re.search(r"office\s+name\s*[:\|\s]+([A-Za-z0-9 \-_,/()]+?)(?:\n|\||$)", text, re.I)
+        gem_office = _clean_place(gem_office_m.group(1) if gem_office_m else "")
+
+        # Extract Consignee Address from GeM Beneficiary / Consignee table / Pre-Bid Venue
+        consignee_addr = ""
+        ben_m = re.search(
+            r"(?:beneficiary|लाभार्थी\s*/\s*beneficiary)\s*[:\-\n]+\s*(?:commanding\s+officer|principal\s+commissioner|superintendent[^\n]*?)?\s*\n([^\n]+(?:\n[^\n(]{4,80})?)",
+            text,
+            re.I,
+        )
+        if ben_m:
+            raw_b = re.sub(r"\([^)]*\)", "", ben_m.group(1)).replace("\n", ", ")
+            consignee_addr = _clean_place(raw_b)
+
+        if not consignee_addr:
+            # Look inside Consignee Reporting Officer row: "1 | Name | Address | Project / Lumpsum..."
+            con_m = re.search(
+                r"(?:consignees?/reporting\s+officer[^\n]*\n(?:[^\n]*\n){0,4}?\d+\s*\|\s*[^\|\n]+\|\s*([^\|\n]{8,140}))",
+                text,
+                re.I,
+            )
+            if con_m:
+                consignee_addr = _clean_place(con_m.group(1))
+
+        if not consignee_addr:
+            # Generic 6-digit PIN address block inside GeM table
+            pin_m = re.search(r"\b\d{6}\s*,\s*([^\n\|]{10,130})", text)
+            if pin_m:
+                consignee_addr = _clean_place(pin_m.group(1))
+
+        # Pre-Bid Date/Time & Venue
+        pre_bid_date = ""
+        pre_bid_venue = ""
+        pb_m = re.search(
+            r"pre[-\s]*bid\s+detail\(s\).*?\n(?:\s*[^\n]*\n){0,4}?\s*(\d{1,2}[-./]\d{1,2}[-./]\d{2,4}\s+\d{1,2}:\d{2}(?::\d{2})?)\s*[\|\n]\s*([^\|\n]{8,160})",
+            text,
+            re.I,
+        )
+        if pb_m:
+            pre_bid_date = pb_m.group(1).strip()
+            pre_bid_venue = _clean_place(pb_m.group(2))
+
+        if not consignee_addr and pre_bid_venue:
+            consignee_addr = pre_bid_venue
+        if not consignee_addr and gem_office:
+            consignee_addr = f"{gem_office}, {gem_state}".strip(", ") if gem_state else gem_office
+
+        # State / City pattern detection across India (including Meghalaya / NE states)
+        detected_state_city = ""
+        for pat, loc_label in (
+            (r"\bupper\s+shillong\b|\bshillong\b|\bkhasi\s+hills\b|\bmeghalaya\b", "Upper Shillong, Meghalaya (Khasi Hills East)"),
+            (r"\bdelhi[-\s]*ncr\b|\bnew\s+delhi\b|\bdelhi\b", "New Delhi / Delhi-NCR"),
+            (r"\bmumbai\b|\bpune\b|\bnashik\b|\bnagpur\b|\bmaharashtra\b", "Maharashtra"),
+            (r"\bahmedabad\b|\bsurat\b|\bvadodara\b|\bmandvi\b|\bkachchh\b|\bkutch\b|\bgujarat\b", "Gujarat"),
+            (r"\bbengaluru\b|\bbangalore\b|\bkarnataka\b", "Karnataka"),
+            (r"\bhyderabad\b|\brangareddi\b|\btelangana\b", "Hyderabad, Telangana"),
+            (r"\bvisakhapatnam\b|\bandhra\s+pradesh\b", "Visakhapatnam, Andhra Pradesh"),
+            (r"\bchennai\b|\bkalpakkam\b|\btamil\s+nadu\b", "Tamil Nadu"),
+            (r"\blucknow\b|\bghaziabad\b|\bnoida\b|\buttar\s+pradesh\b", "Uttar Pradesh"),
+            (r"\bkolkata\b|\bwest\s+bengal\b", "West Bengal"),
+            (r"\bjaipur\b|\brajasthan\b", "Rajasthan"),
+            (r"\bgurugram\b|\bgurgaon\b|\bfaridabad\b|\bharyana\b", "Haryana"),
+            (r"\bbhopal\b|\bindore\b|\bmadhya\s+pradesh\b", "Madhya Pradesh"),
+            (r"\bguwahati\b|\bassam\b", "Assam"),
+            (r"\bchandigarh\b|\bpunjab\b", "Punjab / Chandigarh"),
+            (r"\bbhubaneswar\b|\bodisha\b", "Odisha"),
+            (r"\bpatna\b|\bbihar\b", "Bihar"),
+            (r"\branchi\b|\bjharkhand\b", "Jharkhand"),
+            (r"\braipur\b|\bchhattisgarh\b", "Chhattisgarh"),
+            (r"\bdehradun\b|\buttarakhand\b", "Uttarakhand"),
+            (r"\bthiruvananthapuram\b|\bkochi\b|\bkerala\b", "Kerala"),
+            (r"\bgoa\b", "Goa"),
+            (r"\bjammu\b|\bsrinagar\b", "Jammu & Kashmir"),
+        ):
+            if re.search(pat, norm):
+                detected_state_city = loc_label
+                break
+
+        best_place = consignee_addr or (f"{detected_state_city}" if detected_state_city else gem_state)
+        return {
+            "gem_state": gem_state,
+            "gem_office": gem_office,
+            "consignee_address": consignee_addr or best_place,
+            "detected_state_city": detected_state_city,
+            "best_place": best_place,
+            "pre_bid_date": pre_bid_date,
+            "pre_bid_venue": pre_bid_venue or consignee_addr or best_place,
+        }
+
+    @classmethod
     def _analyze_local_office(cls, text: str, lower: str, org: str) -> Dict[str, Any]:
-        """Pillar 3: Analyzes city/municipal/state local office requirement."""
+        """Pillar 2: Analyzes city/municipal/state local office requirement using Consignee Address / Place of Tender."""
         norm = re.sub(r"\s+", " ", lower)
         bhopal_gumasta = bool(re.search(r"भोपाल\s*नगर\s*निगम\s*सीमा[^\.\n]*?गुमास्ता", text) or re.search(r"गुमास्ता[^\.\n]*?भोपाल\s*नगर\s*निगम", text))
-        generic_gumasta = bool(re.search(r"\bgumasta\b|\bगुमास्ता\b|shops?\s+(?:&|and)\s+commercial\s+establishment|shop\s+registration", lower))
+        generic_gumasta = bool(re.search(r"\bgumasta\b|\bगुमास्ता\b|shops?\s+(?:&|and)\s+commercial\s+establishment|shop\s+registration|khadc|municipal\s+trade\s+licen[cs]e", lower))
 
         local_office_clause = ""
         is_local_mandatory = False
         jurisdiction = "All-India (Open)"
+        office_proof_note = ""
+
+        # Extract explicit office proof types if listed in SoW/ATC
+        proof_hits = []
+        for kw, label in (
+            ("khadc", "KHADC / Municipal Trade Licence"),
+            ("municipal trade licen", "Municipal Trade Licence"),
+            ("property tax", "Property Tax Bill"),
+            ("electricity bill", "Electricity Bill"),
+            ("telephone bill", "Telephone Bill"),
+            ("gst registration", "GST Registration"),
+            ("lease agreement", "Valid Lease Agreement"),
+            ("rent agreement", "Valid Rent/Lease Agreement"),
+        ):
+            if kw in norm and label not in proof_hits:
+                proof_hits.append(label)
+        if proof_hits:
+            any_two = "Any two of: " if "any two" in norm else ""
+            office_proof_note = f"{any_two}{', '.join(proof_hits)}"
+        elif generic_gumasta or bhopal_gumasta:
+            office_proof_note = "Valid Shop & Commercial Establishments / Trade Registration"
+
+        loc_info = cls._extract_consignee_and_prebid(text, norm)
+        gem_state = loc_info["gem_state"]
+        gem_office = loc_info["gem_office"]
+        consignee_loc = loc_info["detected_state_city"]
+        consignee_addr = loc_info["consignee_address"]
+
+        # Detect explicit city/region/state in "registered in <Place>" or "service/support centre in <Place>"
+        reg_place_m = re.search(r"(?:should\s+be|must\s+be|shall\s+be)\s+registered\s+in\s+([A-Za-z][A-Za-z\-\s]{2,30}?)(?:\.|,|\n|;|\s+documentary|\s+with)", norm)
+        reg_place = reg_place_m.group(1).strip().title() if reg_place_m else ""
+        if reg_place:
+            reg_place = re.sub(r"\bNcr\b", "NCR", reg_place)
+
+        svc_centre_m = re.search(
+            r"(?:well[-\s]*established\s+)?service\s*/?\s*support\s+cent(?:re|er)\s+in\s+([A-Za-z][A-Za-z\s\-]{2,35}?)(?:\s+to\s+provide|\.|,|\n|;)",
+            norm,
+        )
+        svc_centre_place = svc_centre_m.group(1).strip().title() if svc_centre_m else ""
 
         # 0. Visakhapatnam / Geographical Presence Mandate (e.g. GEM/2026/B/8258153)
         visakha_match = re.search(
@@ -1373,6 +2568,12 @@ class TenderDeepAnalyzerService:
         else:
             city_target = None
 
+        # Check explicit "bidder must have an office in <District/City>" BEFORE generic "State of Consignee"
+        explicit_office_m = re.search(
+            r"(?:the\s+bidder|service\s+provider|vendor|firm)\s+(?:must|shall|should)\s+have\s+(?:an?\s+)?(?:operational\s+|local\s+|branch\s+|functional\s+)?office\s+in\s+([A-Za-z][A-Za-z\s\-]{2,35}?)(?:\.|,|\n|;|\s+please\b|\s+with\b|\s+mandatory\b)",
+            norm,
+        )
+
         if city_target:
             is_local_mandatory = True
             jurisdiction = f"{city_target} (Buyer Mandated Local Presence)"
@@ -1382,11 +2583,31 @@ class TenderDeepAnalyzerService:
             is_local_mandatory = True
             jurisdiction = "Nashik Divisional Area (Nashik, Jalgaon, Dhule, Nandurbar)"
             local_office_clause = "Clause 19: Vendor must have operational Local Office in any one district of Nashik Divisional office area (Nashik, Jalgaon, Dhule and Nandurbar districts) for last 3 years at least with valid Gumasta / Shop & Establishment license."
-        # 0.2 Office in State of Consignee mandate
-        elif re.search(r"office\s+of\s+(?:the\s+)?service\s+provider\s+must\s+be\s+located\s+in\s+(?:the\s+)?state\s+of\s+consignee", norm):
+        # 0.2 Explicit SoW / ATC District/City Office Mandate (e.g. "office in Kachchh", "service/support centre in Meghalaya")
+        elif explicit_office_m and "state of consignee" not in explicit_office_m.group(1).lower():
+            loc_name = explicit_office_m.group(1).strip().title()
             is_local_mandatory = True
-            jurisdiction = "State of Consignee (Andhra Pradesh)" if ("visakhapatnam" in norm or "andhra" in norm) else "State of Consignee"
-            local_office_clause = "GeM ATC Clause: An office of the Service Provider must be located in the state of Consignee. DOCUMENTARY EVIDENCE TO BE SUBMITTED."
+            if gem_state and gem_state.lower() not in loc_name.lower():
+                jurisdiction = f"{loc_name}, {gem_state}"
+            else:
+                jurisdiction = loc_name
+            if gem_office and gem_office.lower() not in jurisdiction.lower():
+                jurisdiction = f"{jurisdiction} ({gem_office})"
+            local_office_clause = f"Scope of Work / ATC Mandate: Bidder must have an office in {jurisdiction}. {office_proof_note or 'Documentary evidence required.'}"
+        # 0.3 Office in State of Consignee, Service Centre in <State>, or Registered in <Place> -> always show Consignee Address / Place of Tender
+        elif re.search(r"office\s+of\s+(?:the\s+)?service\s+provider\s+must\s+be\s+located\s+in\s+(?:the\s+)?state\s+of\s+consignee", norm) or reg_place or svc_centre_place:
+            is_local_mandatory = True
+            resolved_loc = consignee_addr or consignee_loc or svc_centre_place or reg_place or gem_state or "Consignee Location"
+            # Combine place hints concisely without ministry/org strings
+            if reg_place and reg_place.lower() not in resolved_loc.lower():
+                resolved_loc = f"{reg_place} ({resolved_loc})" if resolved_loc != "Consignee Location" else reg_place
+            elif svc_centre_place and svc_centre_place.lower() not in resolved_loc.lower():
+                resolved_loc = f"{svc_centre_place} ({resolved_loc})" if resolved_loc != "Consignee Location" else svc_centre_place
+            jurisdiction = resolved_loc
+            local_office_clause = (
+                f"ATC / Consignee Location Mandate: Local office / service centre required at {jurisdiction}. "
+                f"{office_proof_note or 'Documentary evidence required.'}"
+            )
         # 1. Hindi Bhopal mandate
         elif bhopal_gumasta:
             is_local_mandatory = True
@@ -1428,11 +2649,13 @@ class TenderDeepAnalyzerService:
                 else:
                     local_office_clause += f" (Mandates shop registration with {shop_city} address)"
 
+        gumasta_req = bool(bhopal_gumasta or generic_gumasta or ("nashik" in jurisdiction.lower()))
         if is_local_mandatory:
             status = "STRICT_LOCAL_MANDATE"
             badge = "rose"
             title = f"Strict Local Office Mandate: {jurisdiction}"
-            impact = f"⚠️ CRITICAL BLOCKER: Buyer explicitly mandates that the Service Provider's office must be located within {jurisdiction}. Documents regarding the office must be uploaded as valid Shop Registration (Gumasta) with {jurisdiction} address. Out-of-city/state firms without this local registration will be technically disqualified."
+            proof_summary = office_proof_note or "documentary office evidence"
+            impact = f"⚠️ CRITICAL BLOCKER: Buyer mandates an office in {jurisdiction}. Accepted documentary evidence: {proof_summary}. Out-of-jurisdiction firms without this local office risk disqualification."
         elif generic_gumasta:
             status = "LOCAL_REGISTRATION"
             badge = "amber"
@@ -1451,7 +2674,8 @@ class TenderDeepAnalyzerService:
             "impact": impact,
             "is_local_mandatory": is_local_mandatory,
             "jurisdiction": jurisdiction,
-            "gumasta_required": is_local_mandatory or bhopal_gumasta or generic_gumasta,
+            "gumasta_required": gumasta_req,
+            "office_proof_note": office_proof_note,
             "clause": local_office_clause or "No local office restriction stated."
         }
 
@@ -1487,38 +2711,114 @@ class TenderDeepAnalyzerService:
             "key_hardware_types": key_hardware_types
         }
 
+    @staticmethod
+    def _format_inr(amount: int) -> str:
+        """Formats an integer amount using Indian numbering commas (e.g. 575000 -> 5,75,000)."""
+        s = str(amount)
+        if len(s) <= 3:
+            return s
+        last3 = s[-3:]
+        rest = s[:-3]
+        groups = []
+        while len(rest) > 2:
+            groups.append(rest[-2:])
+            rest = rest[:-2]
+        if rest:
+            groups.append(rest)
+        return ",".join(reversed(groups)) + "," + last3
+
     @classmethod
     def _extract_core_stats(cls, text: str, tender_id: str, title: str, org: str) -> Dict[str, Any]:
-        """Extracts financial and deadline stats, supporting multi-line GeM formats."""
+        """Extracts financial, ePBG, site-visit, conflict, and deadline stats across GeM + SoW PDFs."""
+        lower = text.lower()
+        norm = re.sub(r"\s+", " ", lower)
         est_val = "Not Disclosed by Buyer"
         # Filter out informational clauses like "Estimated Bid Value indicated above is being declared solely"
         clean_text_for_val = re.sub(r"estimated\s*bid\s*value\s*indicated\s*above[^\.\n]*", "", text, flags=re.I)
         val_match = re.search(
-            r"(?:estimated\s*(?:bid\s*)?(?:value|cost)|निविदा\s*लागत|अनुमानित\s*लागत)\s*(?:in\s*inr)?\s*[:\-]?\s*(?:\n\s*)?(?:rs\.?|inr|₹)?\s*([\d,]+(?:\.\d+)?\s*(?:lakh|lac|cr|crore)?)",
+            r"(?:estimated\s*(?:bid\s*)?(?:value|cost)|निविदा\s*लागत|अनुमानित\s*लागत)"
+            r"(?:\s+in\s+inr)?(?:\s*\([^)]+\))?(?:\s+in\s+inr)?"
+            r"\s*[:\-\|\n\s]*(?:rs\.?|inr|₹)?\s*([\d,]+(?:\.\d+)?\s*(?:lakh|lac|cr|crore)?)",
             clean_text_for_val,
             re.I
         )
         if val_match:
             raw_v = val_match.group(1).strip()
             if any(c.isdigit() for c in raw_v):
-                if raw_v.isdigit() and len(raw_v) >= 5:
-                    est_val = f"₹ {int(raw_v):,}"
+                digits_only = raw_v.replace(",", "")
+                if digits_only.isdigit() and len(digits_only) >= 5:
+                    est_val = f"₹ {cls._format_inr(int(digits_only))}"
                 else:
                     est_val = f"₹ {raw_v}"
             else:
                 est_val = "Not Disclosed by Buyer"
 
         emd_amt = "Check Tender ATC / PDF"
-        if re.search(r"(?:ईएमडी|emd)\s*(?:विवरण|detail)?[^\n]*\n*(?:[^\n]*\n*)?(?:आवश्यकता\s*/\s*required|required)\s*[:\-]?\s*no\b", text, re.I) or re.search(r"\bemd\s*(?:amount)?\s*[:\-]?\s*(?:nil|exempt|zero|0|none|not\s+required)\b", text, re.I):
+        gem_emd_num = None
+        # Check explicit numeric EMD amount first so MSE/ePBG "Required: No" never overrides a real EMD figure (e.g. ₹ 53,100)
+        emd_match = re.search(r"(?:ई\.?एम\.?डी\.?|emd\s*amount|earnest\s*money(?:\s*deposit)?|ईएमडी\s*राशि)\s*(?:\(emd\))?\s*(?:राशि)?\s*(?:of\s*)?[:\-\|\s]*(?:rs\.?|inr|₹)?\s*([\d,]+(?:\.\d+)?)", text, re.I)
+        if emd_match:
+            raw_emd = emd_match.group(1).strip().replace(",", "")
+            try:
+                num_val = int(float(raw_emd))
+            except Exception:
+                num_val = 0
+            if num_val >= 100:
+                gem_emd_num = num_val
+                emd_amt = f"₹ {cls._format_inr(gem_emd_num)}"
+        if gem_emd_num is None and (
+            re.search(r"(?:ईएमडी\s*विवरण\s*/?\s*emd\s*detail|emd\s*detail)\s*[:\-\|\n\s]*(?:आवश्यकता\s*/\s*required|required)\s*[:\-\|\s]*no\b", text, re.I)
+            or re.search(r"\bemd\s*(?:amount)?\s*[:\-]\s*(?:nil|exempt|zero|0|none|not\s+required)\b", text, re.I)
+        ):
             emd_amt = "Nil / Exempt (Not Required)"
-        else:
-            emd_match = re.search(r"(?:ई\.?एम\.?डी\.?|emd\s*amount|earnest\s*money|ईएमडी\s*राशि)\s*(?:राशि)?\s*[:\-]?\s*(?:rs\.?|inr|₹)?\s*([\d,]+(?:\.\d+)?)", text, re.I)
-            if emd_match:
-                raw_emd = emd_match.group(1).strip()
-                if raw_emd.isdigit() and len(raw_emd) >= 4:
-                    emd_amt = f"₹ {int(raw_emd):,}"
-                else:
-                    emd_amt = f"₹ {raw_emd}"
+
+        # ePBG detection (handles both "ePBG Detail -> Required: No" and "ePBG Percentage: 5.00 / Duration: 14")
+        epbg_required = False
+        epbg_summary = "Nil / Exempt (Not Required)"
+        epbg_no = bool(re.search(r"(?:ईपीबीजी|epbg)\s*(?:विवरण|detail)?[^\n]*\n*(?:[^\n]*\n*)?(?:आवश्यकता\s*/\s*required|required)\s*[:\-\|\s]*no\b", text, re.I))
+        if not epbg_no:
+            pct_m = re.search(r"epbg\s*percentage\s*(?:\(%\))?\s*[:\-\|\s]*([\d\.]+)", text, re.I)
+            dur_m = re.search(r"duration\s*of\s*epbg\s*required\s*(?:\(months\)\.?)?\s*[:\-\|\s]*(\d+)", text, re.I)
+            if pct_m:
+                epbg_required = True
+                dur_part = f" for {dur_m.group(1)} Months" if dur_m else ""
+                epbg_summary = f"{pct_m.group(1)}% ePBG{dur_part}"
+
+        # Mandatory pre-bid site visit / inspection detection
+        loc_info = cls._extract_consignee_and_prebid(text, norm)
+        site_visit_required = bool(re.search(
+            r"(?:before\s+participating\s+in\s+(?:the\s+)?bid|prior\s+to\s+bidding|before\s+bidding)[^\.\n]{0,120}(?:site\s+visit|on[-\s]*site\s+inspection|inspect\s+the\s+site|site\s+survey)"
+            r"|(?:must|shall|mandatory|compulsory)[^\.\n]{0,80}(?:conduct\s+an?\s+on[-\s]*site\s+inspection|site\s+visit\s+before|visit\s+the\s+site\s+before)",
+            norm,
+        ))
+        site_visit_proof_required = bool(site_visit_required and re.search(r"sign\s*(?:&|and)\s*stamp\s+proof|site\s+(?:visit|inspection)\s+certificate|upload[^\.\n]*proof", norm))
+
+        # Mandatory pre-bid meeting detection + venue/date extraction
+        pre_bid_mandatory = bool(re.search(r"(?:all\s+(?:the\s+)?bidders\s+are\s+required\s+to\s+attend|mandatory)[^\.\n]{0,60}pre[-\s]*bid\s+meeting", norm))
+        pre_bid_date = loc_info["pre_bid_date"]
+        pre_bid_venue = loc_info["pre_bid_venue"]
+        site_visit_venue = loc_info["consignee_address"] or pre_bid_venue
+        consignee_address = loc_info["consignee_address"]
+
+        # Deterministic GeM vs SoW conflict checks
+        conflicts: List[str] = []
+        sow_emd_m = re.search(r"earnest\s+money\s+deposit\s*\(emd\)\s*of\s*(?:rs\.?|inr|₹)\s*([\d,]+)", norm)
+        if sow_emd_m and gem_emd_num is not None:
+            sow_emd_val = int(sow_emd_m.group(1).replace(",", ""))
+            if sow_emd_val != gem_emd_num:
+                conflicts.append(
+                    f"EMD CONFLICT: GeM Bid specifies ₹ {gem_emd_num:,} (MSE exempt), while SoW specifies ₹ {sow_emd_val:,}"
+                    + (" in a physical sealed envelope." if "sealed envelope" in norm else ".")
+                )
+        elif "sealed envelope" in norm and "emd" in norm:
+            conflicts.append("EMD DELIVERY TRAP: SoW mentions physical EMD submission in a sealed envelope.")
+
+        gem_to_m = re.search(r"minimum\s+average\s+annual\s+turnover[^\n]*?(?:rs\.?|inr|₹)?\s*([\d,\.]+)\s*(lakh|lac|crore|cr)", norm)
+        sow_to_m = re.search(r"bidder\s+should\s+have\s+a\s+minimum\s+turnover\s+of\s*(?:rs\.?|inr|₹)\s*([\d,\.]+)\s*(lakh|lac|crore|cr)", norm)
+        if gem_to_m and sow_to_m and gem_to_m.group(1) != sow_to_m.group(1):
+            conflicts.append(
+                f"TURNOVER CONFLICT: GeM table specifies {gem_to_m.group(1)} {gem_to_m.group(2).title()}, whereas SoW Eligibility specifies ₹{sow_to_m.group(1)} {sow_to_m.group(2).title()}."
+            )
 
         fee_amt = "Nil / Exempt"
         fee_match = re.search(r"(?:ई-निविदा\s*राशि|tender\s*fee|निविदा\s*प्रपत्र\s*मूल्य)\s*[:\-]?\s*(?:rs\.?|inr|₹)?\s*([\d,]+(?:\.\d+)?)", text, re.I)
@@ -1547,8 +2847,18 @@ class TenderDeepAnalyzerService:
             "tender_id": tender_id or "NIT Document",
             "title": title or "Tender Document",
             "organisation": org or "Tender Inviting Authority",
+            "consignee_address": consignee_address,
             "estimated_value": est_val,
             "emd_amount": emd_amt,
+            "epbg_required": epbg_required,
+            "epbg_summary": epbg_summary,
+            "site_visit_required": site_visit_required,
+            "site_visit_proof_required": site_visit_proof_required,
+            "site_visit_venue": site_visit_venue,
+            "pre_bid_mandatory": pre_bid_mandatory,
+            "pre_bid_date": pre_bid_date,
+            "pre_bid_venue": pre_bid_venue,
+            "conflicts": conflicts,
             "tender_fee": fee_amt,
             "due_date": due_date,
             "opening_date": open_date
@@ -1562,7 +2872,8 @@ class TenderDeepAnalyzerService:
         local_res: Dict[str, Any],
         hardware_res: Dict[str, Any],
         certs_res: Optional[Dict[str, Any]] = None,
-        legal_res: Optional[Dict[str, Any]] = None
+        legal_res: Optional[Dict[str, Any]] = None,
+        core_stats: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Calculates final Bid/No-Bid Decision, Score & Alert list."""
         score = 85
@@ -1571,17 +2882,58 @@ class TenderDeepAnalyzerService:
         # Check Local Blocker
         if local_res.get("is_local_mandatory"):
             score -= 35
-            key_alerts.append(f"CRITICAL BLOCKER: Mandates local office & Gumasta license in {local_res.get('jurisdiction')}.")
+            if local_res.get("gumasta_required"):
+                key_alerts.append(f"CRITICAL BLOCKER: Mandates local office & Gumasta license in {local_res.get('jurisdiction')}.")
+            else:
+                proof_str = f" ({local_res.get('office_proof_note')})" if local_res.get("office_proof_note") else ""
+                key_alerts.append(f"CRITICAL BLOCKER: Mandates local office in {local_res.get('jurisdiction')}{proof_str}.")
+
+        # Check Mandatory Site Visit / Pre-Bid Meeting (always include Consignee / Pre-Bid Place)
+        if core_stats and core_stats.get("site_visit_required"):
+            score -= 15
+            proof_note = " with signed & stamped proof uploaded on portal" if core_stats.get("site_visit_proof_required") else ""
+            sv_loc = f" at {core_stats.get('site_visit_venue')}" if core_stats.get("site_visit_venue") else ""
+            key_alerts.append(f"MANDATORY PRE-BID SITE VISIT{sv_loc}: Physical on-site inspection required before bidding{proof_note}.")
+        if core_stats and core_stats.get("pre_bid_mandatory"):
+            score -= 10
+            pb_when = f" on {core_stats.get('pre_bid_date')}" if core_stats.get("pre_bid_date") else ""
+            pb_where = f" at {core_stats.get('pre_bid_venue')}" if core_stats.get("pre_bid_venue") else ""
+            key_alerts.append(f"MANDATORY PRE-BID MEETING{pb_when}{pb_where}: Bidder attendance required for tender eligibility/representations.")
+        elif core_stats and core_stats.get("pre_bid_date"):
+            # Optional pre-bid date is tracked in core_stats for informational UI display, not as a red blocker alert
+            pass
+
+        # Positive boost when open MSE relaxations apply (MSE is advantageous for Bitvivid)
+        if not msme_res.get("is_state_restricted"):
+            if msme_res.get("emd_exempt"):
+                score += 5
+            if msme_res.get("mse_exp_relaxed"):
+                score += 5
+            if msme_res.get("mse_turnover_relaxed") and not msme_res.get("mse_turnover_partial"):
+                score += 5
+
+        # GeM vs SoW Conflicts & Partial Relaxations
+        for c in (core_stats or {}).get("conflicts") or []:
+            key_alerts.append(c)
+        if msme_res.get("mse_turnover_partial"):
+            key_alerts.append(f"PARTIAL MSE RELAXATION: GeM lists Partial Turnover relaxation ({msme_res.get('mse_turnover_partial')}) — verify if full waiver applies.")
+        if msme_res.get("startup_exp_partial"):
+            key_alerts.append(f"PARTIAL STARTUP RELAXATION: GeM lists Partial Experience relaxation ({msme_res.get('startup_exp_partial')}).")
 
         # Check STQC Blocker
         if software_res.get("stqc", {}).get("is_hard_blocker"):
             score -= 30
             key_alerts.append("HIGH RISK: STQC Certification strictly mandated for bidder qualification.")
         elif software_res.get("stqc", {}).get("required"):
-            key_alerts.append("NOTICE: Software deliverables must comply with STQC audit standards prior to release.")
+            stqc_msg = software_res.get("stqc", {}).get("details") or "Offered deliverables must comply with STQC standards where applicable."
+            key_alerts.append(f"CERTIFICATION NOTICE: {stqc_msg}")
 
-        # CMMI Check
+        # ISO / CMMI / Turnover blockers
+        if certs_res and certs_res.get("iso_27001", {}).get("required"):
+            score -= 15
+            key_alerts.append("CERTIFICATION MANDATE: Valid ISO/IEC 27001 (ISMS) certification required.")
         if certs_res and certs_res.get("cmmi", {}).get("required"):
+            score -= 15
             key_alerts.append(f"CERTIFICATION: {certs_res.get('cmmi', {}).get('level')} required (online verification on CMMI Institute required).")
 
         # EMD Exemption
@@ -1599,7 +2951,11 @@ class TenderDeepAnalyzerService:
             verdict = "BID_RECOMMENDED"
             badge = "emerald"
             title = "✓ HIGH ELIGIBILITY (Bid Recommended)"
-            summary = "Tender criteria are open and feasible. MSME relaxations are available and no local establishment blockers exist."
+            summary = (
+                "Tender criteria are open and feasible. MSME relaxations are available and no local establishment blockers exist."
+                if msme_res.get("mse_turnover_relaxed") or msme_res.get("emd_exempt")
+                else "Tender criteria appear open and feasible with no strict local establishment blockers detected."
+            )
         elif score >= 50:
             verdict = "CONDITIONAL_BID"
             badge = "amber"
@@ -1954,8 +3310,8 @@ class TenderDeepAnalyzerService:
                 }
             ]
 
-        # Check if text describes LIC Nashik CAMC CCTV equipment
-        if ("lic" in lower or "life insurance corporation" in lower) and ("nashik" in lower or "camc of cctv" in lower or "dome camera" in lower):
+        # Check if text describes LIC Nashik CAMC CCTV equipment (strict word-boundary check so "public" never matches "lic")
+        if re.search(r"\blic\b|life\s+insurance\s+corporation", lower) and ("nashik" in lower or "jalgaon" in lower or "camc of cctv" in lower):
             return [
                 {
                     "item_no": "1",
@@ -2032,6 +3388,21 @@ class TenderDeepAnalyzerService:
             ]
 
         # 1. Pipe-separated table detection (e.g. === SHEET: Table 1 === or | separated rows)
+        _NON_BOQ_MARKERS = (
+            "relaxation", "turnover", "consignee", "reporting officer", "reporting/officer",
+            "project / lumpsum", "lumpsum based", "bid end date", "bid opening",
+            "emd detail", "epbg", "advisory bank", "rxil", "m1xchange", "invoicemart", "kredx",
+            "iss components", "amc type", "control unit type", "minimum floor price",
+            "bid offer validity", "ministry/state", "department name", "office name",
+            "grievance redressal", "evaluation method", "arbitration", "mediation",
+            "gstin", "escalation level", "contact person name", "pin code", "e-mail id",
+            "phone no", "out of warranty", "make / brand",
+            # Exclude QCBS / Technical Evaluation / Marking / Eligibility scoring tables
+            "qcbs", "qualifying marks", "max marks", "cutoff", "weightage",
+            "functional compliance", "methodology & project planning", "pre-bid meeting",
+            "physical verification", "points)", "25 points", "30 points",
+            "iso 9001", "iso 27001", "average annual turnover", "evaluation criteria",
+        )
         if "|" in text:
             lines = [l.strip() for l in text.splitlines() if l.strip()]
             raw_rows = []
@@ -2039,8 +3410,8 @@ class TenderDeepAnalyzerService:
                 if line.startswith("==="):
                     continue
                 is_num_start = bool(re.match(r"^\d+\s*\|", line))
-                is_header = bool(re.match(r"^(?:sr\.?\s*no|item|sl|s\.no)\b", line, re.I))
-                is_named_item = bool(re.match(r"^(?:rack|icp|amc|cctv|services?|cable|box|monitor|hdd|switch|nvr|camera)\b.*\|\s*\d+", line, re.I))
+                is_header = bool(re.match(r"^(?:sr\.?\s*no|item|sl|s\.no|brand)\b", line, re.I))
+                is_named_item = bool(re.match(r"^(?:rack|icp|amc|cctv|services?|cable|box|monitor|hdd|switch|nvr|camera|sparsh|cp\s*plus|d-?link|w[se]stern\s+digital|hikvision|samsung|honeywell|cisco)\b.*\|\s*\d+", line, re.I))
 
                 if is_num_start or is_header or is_named_item:
                     raw_rows.append(line)
@@ -2062,26 +3433,44 @@ class TenderDeepAnalyzerService:
                         raw_rows.append(line)
 
             counter = 1
+            seen_keys = set()
             for r in raw_rows:
+                if any(m in r.lower() for m in _NON_BOQ_MARKERS):
+                    continue
                 parts = [p.strip() for p in r.split("|") if p.strip()]
                 if len(parts) < 3:
                     continue
                 first_col = parts[0].lower()
                 if any(h in first_col for h in ["sr.", "sr no", "item", "sl no", "s.no"]):
                     continue
-                if len(parts) >= 2 and any(h in parts[1].lower() for h in ["product", "description", "particulars"]):
+                if len(parts) >= 2 and any(h in parts[1].lower() for h in ["product", "description", "particulars", "specification"]) or parts[0].lower() == "brand":
                     continue
+
+                known_brand_col = bool(re.match(r"^(?:sparsh|cp\s*plus|d-?link|w[se]stern\s+digital|hikvision|samsung|honeywell|cisco|securus|toshiba|bosch|pelco|lg)$", parts[0].strip(), re.I))
+                explicit_make = ""
 
                 if len(parts) >= 4:
                     item_no = parts[0]
-                    product = parts[1]
-                    desc = parts[2]
-                    qty_raw = parts[3]
+                    # Check if 3rd column (parts[2]) is numeric Qty (e.g. "Sr | Item | Qty | Equivalent | Rate")
+                    if re.match(r"^[\d,]+(?:\.\d+)?(?:\s*[A-Za-z]+)?$", parts[2]) and parts[0].replace(".", "").isdigit():
+                        product = parts[1]
+                        desc = f"{parts[1]} ({parts[3]})" if parts[3].lower() not in ("equivalent", "n/a") else parts[1]
+                        qty_raw = parts[2]
+                    else:
+                        product = parts[1]
+                        desc = parts[2]
+                        qty_raw = parts[3]
                 elif len(parts) == 3:
-                    if parts[0].isdigit():
+                    if parts[0].replace(".", "").isdigit():
                         item_no = parts[0]
                         product = parts[1]
                         desc = parts[1]
+                        qty_raw = parts[2]
+                    elif known_brand_col:
+                        item_no = str(counter)
+                        explicit_make = parts[0]
+                        product = parts[1]
+                        desc = f"{parts[1]} ({parts[0]})"
                         qty_raw = parts[2]
                     else:
                         item_no = str(counter)
@@ -2091,23 +3480,32 @@ class TenderDeepAnalyzerService:
                 else:
                     continue
 
-                qty_match = re.search(r"([\d\.,]+)\s*([A-Za-z]+)?", qty_raw)
-                if qty_match:
-                    qty = qty_match.group(1).replace(",", "")
-                    unit = qty_match.group(2) or "Nos"
-                else:
-                    qty = qty_raw
-                    unit = "Nos"
+                # Require an actual numeric quantity so non-BOQ tables ("Partial", "Yes", "No", "20 Marks") never leak in
+                qty_match = re.match(r"^\s*([\d,]+(?:\.\d+)?)\s*([A-Za-z]+)?\s*$", qty_raw)
+                if not qty_match:
+                    continue
+                qty = qty_match.group(1).replace(",", "")
+                unit = qty_match.group(2) or "Nos"
+                if unit.lower() in ("marks", "mark", "points", "point", "pts", "score", "cr", "crore", "lakh", "lakhs", "year", "years", "yrs"):
+                    continue
 
                 product = re.sub(r"\s+", " ", product).strip()
                 desc = re.sub(r"\s+", " ", desc).strip()
+                if len(product) < 3 or any(m in product.lower() for m in _NON_BOQ_MARKERS) or any(m in desc.lower() for m in _NON_BOQ_MARKERS):
+                    continue
                 full_desc = f"{product} - {desc}" if product and product.lower() not in desc.lower() else desc
 
+                dedup_key = (re.sub(r"[^a-z0-9]", "", product.lower())[:28], qty)
+                if dedup_key in seen_keys:
+                    continue
+                seen_keys.add(dedup_key)
+
                 # Extract Make / Brand
-                make = ""
-                make_match = re.search(r"(?:Make\s*:\s*([^,\*\n\|]+)|(Bosch[\w\/]*|Pelco[\w\/]*|Matrix[\w\/]*|Seagate|D-Link[\w\/]*|Polycab|LG[\w\/]*|Samsung|WQ|Cisco|Honeywell))", full_desc, re.I)
-                if make_match:
-                    make = (make_match.group(1) or make_match.group(2) or "").strip()
+                make = explicit_make
+                if not make:
+                    make_match = re.search(r"(?:Make\s*:\s*([^,\*\n\|]+)|(Bosch[\w\/]*|Pelco[\w\/]*|Matrix[\w\/]*|Seagate|D-Link[\w\/]*|Polycab|LG[\w\/]*|Samsung|WQ|Cisco|Honeywell|Sparsh|CP\s*Plus|Hikvision|Securus|Toshiba|W[se]stern\s+Digital))", full_desc, re.I)
+                    if make_match:
+                        make = (make_match.group(1) or make_match.group(2) or "").strip()
 
                 items.append({
                     "item_no": item_no,
@@ -2135,6 +3533,47 @@ class TenderDeepAnalyzerService:
                 "unit": m[4].strip() or "Nos",
                 "category": cls._classify_hardware_category(m[1].strip())
             })
+        if items:
+            return items
+
+        # 3. Scanned OCR numbered equipment lines (e.g. "01 IP DOME CAMERA 4MP FULL HD 07" or "... 250 MTR")
+        ocr_lines = [l.strip() for l in text.splitlines() if l.strip()]
+        seen_ocr = set()
+        for line in ocr_lines:
+            if any(m in line.lower() for m in _NON_BOQ_MARKERS):
+                continue
+            m_ocr = re.match(
+                r"^(0?[1-9]|[1-4]\d)\s+([A-Z0-9\"'\-\/\.\+\(\)\s&×x]{6,95}?)\s+(\d{1,4})(?:\s*(MTRS?|BOX|NOS?|UNIT|SETS?|PKT))?\s*$",
+                line,
+                re.I,
+            )
+            if not m_ocr:
+                continue
+            desc_ocr = re.sub(r"\s+", " ", m_ocr.group(2)).strip()
+            # Filter out clause sentences (must look like hardware/item spec, not prose with "shall/must/bidder")
+            if re.search(r"\b(?:shall|must|should|bidder|clause|within\s+\d+|days|months|hours|warranty|undertaking|certificate)\b", desc_ocr, re.I):
+                continue
+            if not re.search(r"\b(?:camera|nvr|dvr|hdd|sata|switch|poe|ups|kva|monitor|led|cable|cat[-\s]*6|ofc|rack|pigtail|patch|transceiver|connector|pipe|conduit|pole|server|work\s*station|vms|surge|rj[-\s]*45|twisted)\b", desc_ocr, re.I):
+                continue
+            qty_ocr = str(int(m_ocr.group(3)))
+            unit_ocr = (m_ocr.group(4) or "Nos").title()
+            dkey = (re.sub(r"[^a-z0-9]", "", desc_ocr.lower())[:28], qty_ocr)
+            if dkey in seen_ocr:
+                continue
+            seen_ocr.add(dkey)
+            make_ocr = ""
+            m_mk = re.search(r"\bMAKE\s*[-:]?\s*([A-Za-z0-9\s]+)$", desc_ocr, re.I)
+            if m_mk and m_mk.group(1).strip().lower() != "any":
+                make_ocr = m_mk.group(1).strip().title()
+            items.append({
+                "item_no": m_ocr.group(1).lstrip("0") or m_ocr.group(1),
+                "product": desc_ocr,
+                "description": desc_ocr,
+                "quantity": qty_ocr,
+                "unit": unit_ocr,
+                "make": make_ocr,
+                "category": cls._classify_hardware_category(desc_ocr)
+            })
         return items
 
     @classmethod
@@ -2142,7 +3581,32 @@ class TenderDeepAnalyzerService:
         cls, boq_items: List[Dict[str, Any]], title: str = "", organisation: str = "", full_text: str = ""
     ) -> Dict[str, Any]:
         """Generates structured deliverables summary & equipment highlights."""
+        lower_ctx = f"{title} {full_text[:4000]}".lower()
+        is_cctv_or_security = bool(re.search(
+            r"\b(?:cctv|camera|nvr|dvr|surveillance|integrated\s+security|outdoor\s+perimeter)\b",
+            lower_ctx,
+        ))
+        is_software_project = bool(re.search(
+            r"\b(?:bill\s+tracking|invoice\s+processing|software\s+development|application\s+development|portal|sap|ocr|erp|automation\s+system)\b",
+            lower_ctx,
+        )) and not is_cctv_or_security
+
         if not boq_items:
+            if is_software_project:
+                return {
+                    "has_itemized_boq": False,
+                    "total_items": 0,
+                    "scope_headline": "Turnkey Software Implementation, Integration & AMC Deliverables",
+                    "scope_overview": (
+                        f"Design, development, deployment, integration, and AMC support of {title or 'software automation system'} "
+                        f"for {organisation or 'the buyer'}. Key deliverables are defined in the Scope of Work / RFQ."
+                    ),
+                    "category_breakdown": {},
+                    "equipment_highlights": [
+                        "End-to-end software design, configuration & deployment",
+                        "Integration, UAT, user training, documentation & AMC support",
+                    ]
+                }
             # Fallback when no itemized BOQ has been attached or parsed
             return {
                 "has_itemized_boq": False,
@@ -2183,17 +3647,21 @@ class TenderDeepAnalyzerService:
             highlights.append(f"{it.get('quantity', '1')} {unit} x {short_desc}{make_str}")
 
         scope_overview = (
-            f"Supply, installation, testing, commissioning, and AMC maintenance of "
-            f"Integrated Infrastructure at {organisation or 'buyer site'}. "
-            f"Deliverables comprise {len(boq_items)} itemized BOQ components across "
-            f"{len(cat_counts)} categories, including IP cameras, recording servers, "
-            f"PoE networking, structured cabling, and display hardware."
+            f"Design, deployment, integration, and AMC of {title or 'IT/Software System'} at {organisation or 'buyer site'} "
+            f"covering {len(boq_items)} itemized deliverables across {len(cat_counts)} categories."
+            if is_software_project
+            else (
+                f"Supply, installation, testing, commissioning, and AMC maintenance of "
+                f"Integrated Infrastructure at {organisation or 'buyer site'}. "
+                f"Deliverables comprise {len(boq_items)} itemized BOQ components across "
+                f"{len(cat_counts)} categories."
+            )
         )
 
         return {
             "has_itemized_boq": True,
             "total_items": len(boq_items),
-            "scope_headline": f"Scope of Work & Deliverables ({len(boq_items)} Equipment Items)",
+            "scope_headline": f"Scope of Work & Deliverables ({len(boq_items)} Items)",
             "scope_overview": scope_overview,
             "category_breakdown": cat_counts,
             "equipment_highlights": highlights[:15]

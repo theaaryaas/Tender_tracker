@@ -34,9 +34,19 @@ class Settings(BaseSettings):
         "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
     )
 
+    # Local Ollama LLM Configuration (loaded from .env / environment variables)
+    OLLAMA_ENABLED: bool = True
+    OLLAMA_BASE_URL: str = "http://host.docker.internal:11434"
+    OLLAMA_MODEL: str = ""
+    OLLAMA_VISION_MODEL: str = ""
+    OLLAMA_TIMEOUT_SECONDS: float = 150.0
+    OLLAMA_VISION_TIMEOUT_SECONDS: float = 180.0
+    OLLAMA_MAX_CHARS: int = 32000
+
     class Config:
-        env_file = ".env"
+        env_file = (".env", str(BASE_DIR.parent / ".env"))
         case_sensitive = True
+        extra = "ignore"
 
 settings = Settings()
 

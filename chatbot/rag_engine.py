@@ -37,7 +37,29 @@ class LocalRAGEngine:
         raw_text = tender_data.get("extracted_pdf_text") or ""
         chunks = cls._chunk_text(raw_text)
 
-        # 3. Intent Detection & Dedicated Clause Resolvers
+        # 3. Try local Ollama LLM grounded on tender metadata & retrieved chunks (with safe fallback)
+        matched_chunks = cls._search_chunks(chunks, q_clean, top_k=4)
+        try:
+            from backend.services.ollama_service import OllamaService
+            if OllamaService.is_enabled():
+                chunk_texts = [c["text"] for c, _ in matched_chunks]
+                llm_answer = OllamaService.answer_tender_question(tender_data, chunk_texts, q_clean)
+                if llm_answer and llm_answer.strip():
+                    sources = [f"PDF Excerpt #{c['id']}" for c, _ in matched_chunks] or ["Tender Core Record"]
+                    return {
+                        "answer": llm_answer.strip(),
+                        "sources": ["Ollama Local LLM"] + sources,
+                        "confidence": "High (Ollama LLM)",
+                        "suggested_followups": [
+                            "What are the mandatory documents to collect and prepare?",
+                            "Are there any GeM vs ATC conflicts or traps?",
+                            "Are MSE or Startups exempt?"
+                        ]
+                    }
+        except Exception:
+            pass
+
+        # 4. Intent Detection & Dedicated Clause Resolvers (Instant Fallback)
         # --- A. EMD & Bank Guarantee / ePBG ---
         if any(w in q_lower for w in ["emd", "earnest money", "bid security", "epbg", "bank guarantee", "security deposit"]):
             return cls._resolve_emd_epbg(tender_data, chunks)

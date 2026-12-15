@@ -3,6 +3,7 @@ from sqlalchemy.orm import Session
 from typing import Optional, List, Dict, Any
 import asyncio
 import io
+import re
 from datetime import datetime, timezone
 from backend.core.db import get_db, SessionLocal
 from backend.core.date_utils import parse_closing_datetime, IST
@@ -616,12 +617,17 @@ async def analyze_tender_ad_hoc(
     if file and file not in uploaded_files:
         uploaded_files.append(file)
 
+    uploaded_fnames = {(f.filename or "").lower().strip() for f in uploaded_files if f.filename}
+    pdf_blobs: List[bytes] = []
+
     for up_file in uploaded_files:
         content = await up_file.read()
         fname = (up_file.filename or "").lower()
         if fname.endswith(".pdf"):
+            pdf_blobs.append(content)
             pdf_txt = TenderDeepAnalyzerService.extract_text_from_pdf_bytes(content)
-            text_content = (text_content + f"\n\n=== FILE: {up_file.filename} ===\n" + pdf_txt) if text_content else pdf_txt
+            block = f"=== DOCUMENT: {up_file.filename} ===\n{pdf_txt}" if pdf_txt else ""
+            text_content = (text_content + "\n\n" + block) if text_content else block
         elif fname.endswith(".xlsx") or fname.endswith(".xls") or fname.endswith(".csv"):
             excel_text = TenderDeepAnalyzerService.extract_text_from_excel_bytes(content, fname)
             boq_content = (boq_content + "\n\n" + excel_text) if boq_content else excel_text
@@ -629,6 +635,21 @@ async def analyze_tender_ad_hoc(
         elif fname.endswith(".txt"):
             t_txt = content.decode("utf-8", errors="ignore")
             text_content = (text_content + "\n\n" + t_txt) if text_content else t_txt
+
+    for blob in pdf_blobs:
+        try:
+            linked = await PDFService.fetch_linked_attachments(
+                blob, existing_filenames=uploaded_fnames, enable_vision_ocr=True
+            )
+            for doc_txt in linked.get("documents_text") or []:
+                text_content = (text_content + "\n\n" + doc_txt) if text_content else doc_txt
+            for meta in linked.get("documents_meta") or []:
+                uploaded_fnames.add((meta.get("name") or "").lower().strip())
+            if linked.get("boq_texts"):
+                extra_boq = "\n\n".join(linked["boq_texts"])
+                boq_content = (boq_content + "\n\n" + extra_boq) if boq_content else extra_boq
+        except Exception:
+            pass
 
     if boq_file:
         bcontent = await boq_file.read()
@@ -703,17 +724,34 @@ async def force_tender_deep_analyze(tender_id: str, db: Session = Depends(get_db
         raise HTTPException(status_code=404, detail="Tender not found")
 
     target_url = tender.doc_url or tender.url
-    if not tender.extracted_pdf_text and target_url:
+    linked_boq_text = None
+    needs_pdf_or_links = (
+        not tender.extracted_pdf_text
+        or ("=== DOCUMENT:" not in (tender.extracted_pdf_text or "") and bool(target_url))
+    )
+    if needs_pdf_or_links and target_url:
         try:
             clauses = await PDFService.extract_clauses_from_url(
                 target_url,
                 keyword=tender.matched_keywords,
                 tender_id=tender.tender_id,
-                tender_title=tender.title
+                tender_title=tender.title,
+                fetch_linked_attachments=True,
+                enable_vision_ocr=True,
             )
+            linked_boq_text = clauses.pop("linked_boq_text", None)
+            linked_docs = clauses.pop("linked_documents", None) or []
             for k, v in clauses.items():
                 if v and hasattr(tender, k):
+                    if k == "extracted_pdf_text" and tender.extracted_pdf_text and len(str(v)) < len(tender.extracted_pdf_text):
+                        continue
                     setattr(tender, k, v)
+            if linked_docs:
+                cur_docs = list(tender.documents or [])
+                for ld in linked_docs:
+                    if not any(d.get("name") == ld.get("name") for d in cur_docs):
+                        cur_docs.append(ld)
+                tender.documents = cur_docs
         except Exception:
             pass
 
@@ -725,7 +763,8 @@ async def force_tender_deep_analyze(tender_id: str, db: Session = Depends(get_db
         text=text,
         tender_id=tender.tender_id,
         title=tender.title,
-        organisation=tender.organisation or ""
+        organisation=tender.organisation or "",
+        boq_content=linked_boq_text,
     )
     tender.deep_analysis = analysis
     if analysis.get("overall_verdict", {}).get("score"):
@@ -770,6 +809,8 @@ async def upload_document_and_analyze(
     accumulated_texts = []
     accumulated_boq = []
     existing_docs = list(tender.documents or [])
+    known_fnames = {(f.filename or "").lower().strip() for f in uploaded_files if f.filename}
+    pdf_contents_for_links: List[bytes] = []
 
     for up_file in uploaded_files:
         content = await up_file.read()
@@ -778,6 +819,7 @@ async def upload_document_and_analyze(
 
         text_content = ""
         if lower_fname.endswith(".pdf"):
+            pdf_contents_for_links.append(content)
             text_content = TenderDeepAnalyzerService.extract_text_from_pdf_bytes(content)
         elif lower_fname.endswith(".xlsx") or lower_fname.endswith(".xls") or lower_fname.endswith(".csv"):
             excel_text = TenderDeepAnalyzerService.extract_text_from_excel_bytes(content, filename)
@@ -801,9 +843,42 @@ async def upload_document_and_analyze(
         if not any(d.get("name") == filename for d in existing_docs):
             existing_docs.append(doc_entry)
 
+    # Also auto-fetch embedded SoW/ATC/BOQ links if an uploaded GeM PDF points to attachments not yet present
+    for d in existing_docs:
+        if d.get("name"):
+            known_fnames.add(str(d["name"]).lower().strip())
+    for pdf_blob in pdf_contents_for_links:
+        try:
+            linked = await PDFService.fetch_linked_attachments(
+                pdf_blob, existing_filenames=known_fnames, enable_vision_ocr=True
+            )
+            for doc_txt in linked.get("documents_text") or []:
+                accumulated_texts.append(doc_txt)
+            for b_txt in linked.get("boq_texts") or []:
+                accumulated_boq.append(b_txt)
+            for meta in linked.get("documents_meta") or []:
+                fname_l = (meta.get("name") or "").lower().strip()
+                if fname_l:
+                    known_fnames.add(fname_l)
+                if not any(d.get("name") == meta.get("name") for d in existing_docs):
+                    existing_docs.append(meta)
+        except Exception:
+            pass
+
     tender.documents = existing_docs
+    # Deduplicate === DOCUMENT: <filename> === blocks so re-uploading never duplicates text inside extracted_pdf_text
+    existing_text = tender.extracted_pdf_text or ""
+    if existing_text and uploaded_files:
+        for up_file in uploaded_files:
+            fname_esc = re.escape(up_file.filename or "uploaded_document")
+            existing_text = re.sub(
+                rf"=== DOCUMENT:\s*{fname_esc}\s*===.*?(?=(?:=== DOCUMENT:|\Z))",
+                "",
+                existing_text,
+                flags=re.DOTALL,
+            )
     combined_uploaded = "\n\n".join(accumulated_texts)
-    combined_text = ((tender.extracted_pdf_text or "") + "\n\n" + combined_uploaded).strip()
+    combined_text = (existing_text.strip() + "\n\n" + combined_uploaded).strip()
     boq_joined = "\n\n".join(accumulated_boq)
 
     analysis = TenderDeepAnalyzerService.analyze(
@@ -849,8 +924,18 @@ async def parse_tender_pdf(tender_id: str, db: Session = Depends(get_db)):
         target_url,
         keyword=tender.matched_keywords,
         tender_id=tender.tender_id,
-        tender_title=tender.title
+        tender_title=tender.title,
+        fetch_linked_attachments=True,
+        enable_vision_ocr=True,
     )
+    clauses.pop("linked_boq_text", None)
+    linked_docs = clauses.pop("linked_documents", None) or []
+    if linked_docs:
+        cur_docs = list(tender.documents or [])
+        for ld in linked_docs:
+            if not any(d.get("name") == ld.get("name") for d in cur_docs):
+                cur_docs.append(ld)
+        tender.documents = cur_docs
     for k, v in clauses.items():
         if v and hasattr(tender, k):
             setattr(tender, k, v)

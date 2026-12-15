@@ -9,9 +9,20 @@ services:
       - tender_data:/app/data
     env_file:
       - .env
-    # Host machine (Postgres) se connect karne ke liye Linux helper
+    # Host machine (Postgres / native Ollama) se connect karne ke liye Linux helper
     extra_hosts:
       - "host.docker.internal:host-gateway"
 
+  # Optional containerized Ollama for production hosts without native Ollama:
+  # Run with: docker compose -f docker-compose.prod.yaml --profile ollama up -d
+  ollama:
+    image: ollama/ollama:latest
+    container_name: bitvivid-tender-ollama
+    profiles: ["ollama"]
+    restart: unless-stopped
+    volumes:
+      - ollama_models:/root/.ollama
+
 volumes:
   tender_data:
+  ollama_models:

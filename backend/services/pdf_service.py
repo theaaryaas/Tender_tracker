@@ -1,18 +1,173 @@
 import httpx
+import os
 import re
 import io
-from typing import Dict, Any, Optional
+from typing import Dict, Any, List, Optional, Set
+from urllib.parse import urlparse, parse_qs, unquote
 from pypdf import PdfReader
 from backend.core.config import settings
 
 class PDFService:
+    _EXCLUDED_LINK_MARKERS = (
+        "gtc/pdfbydate",
+        "downloadomppdfile",
+        "/bidding/bid/bidsla/",
+        "downloadcaapprovalqcbs",
+    )
+
+    @staticmethod
+    def extract_linked_attachment_urls(pdf_bytes: bytes) -> List[Dict[str, str]]:
+        """
+        Extracts buyer-uploaded attachment links (Scope of Work, ATC, Technical Specs, BOQ, NDA)
+        embedded inside a GeM Bid PDF via PyMuPDF URI link annotations.
+        Excludes generic GeM boilerplate links (GTC, OM PPD, SLA templates).
+        """
+        if not pdf_bytes:
+            return []
+        try:
+            import fitz
+            doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+        except Exception:
+            return []
+
+        found: List[Dict[str, str]] = []
+        seen_urls: Set[str] = set()
+        try:
+            for page_idx, page in enumerate(doc):
+                for link in page.get_links() or []:
+                    uri = (link.get("uri") or "").strip()
+                    if not uri or not uri.lower().startswith(("http://", "https://")):
+                        continue
+                    low_uri = uri.lower()
+                    if any(excl in low_uri for excl in PDFService._EXCLUDED_LINK_MARKERS):
+                        continue
+
+                    is_buyer_doc = (
+                        "/resources/upload_nas/" in low_uri
+                        or "/downloadbuyerdoc/" in low_uri
+                        or "filedownloadpath=" in low_uri
+                        or low_uri.split("?", 1)[0].endswith((".pdf", ".xlsx", ".xls", ".csv"))
+                    )
+                    if not is_buyer_doc or uri in seen_urls:
+                        continue
+                    seen_urls.add(uri)
+
+                    parsed = urlparse(uri)
+                    qs = parse_qs(parsed.query)
+                    if "fileDownloadPath" in qs and qs["fileDownloadPath"]:
+                        fname = os.path.basename(unquote(qs["fileDownloadPath"][0]))
+                    else:
+                        fname = os.path.basename(unquote(parsed.path))
+                    if not fname or "." not in fname:
+                        fname = f"gem_attachment_p{page_idx + 1}.pdf"
+
+                    anchor = ""
+                    try:
+                        if link.get("from"):
+                            anchor = page.get_textbox(link["from"]).strip()
+                    except Exception:
+                        anchor = ""
+
+                    found.append({
+                        "url": uri,
+                        "filename": fname,
+                        "anchor": anchor,
+                        "page": str(page_idx + 1),
+                    })
+        finally:
+            try:
+                doc.close()
+            except Exception:
+                pass
+        return found
+
+    @classmethod
+    async def fetch_linked_attachments(
+        cls,
+        pdf_bytes: bytes,
+        existing_filenames: Optional[Set[str]] = None,
+        client: Optional[httpx.AsyncClient] = None,
+        enable_vision_ocr: bool = True,
+        max_files: int = 6,
+    ) -> Dict[str, Any]:
+        """
+        Downloads embedded GeM Scope of Work / ATC / BOQ / NDA PDFs or spreadsheets
+        linked inside a GeM Bid PDF and extracts their full text (including Vision OCR).
+        """
+        links = cls.extract_linked_attachment_urls(pdf_bytes)
+        if not links:
+            return {"documents_text": [], "boq_texts": [], "documents_meta": []}
+
+        from backend.services.deep_analysis_service import TenderDeepAnalyzerService
+
+        seen_names = {n.lower().strip() for n in (existing_filenames or set()) if n}
+        close_client = False
+        if client is None:
+            client = httpx.AsyncClient(timeout=25.0, follow_redirects=True)
+            close_client = True
+
+        headers = {"User-Agent": settings.USER_AGENT, "Accept": "application/pdf,*/*"}
+        documents_text: List[str] = []
+        boq_texts: List[str] = []
+        documents_meta: List[Dict[str, Any]] = []
+
+        try:
+            for entry in links[:max_files]:
+                fname = entry["filename"]
+                if fname.lower().strip() in seen_names:
+                    continue
+                try:
+                    resp = await client.get(entry["url"], headers=headers)
+                    if resp.status_code != 200 or not resp.content or len(resp.content) > 15 * 1024 * 1024:
+                        continue
+                    data = resp.content
+                    low_name = fname.lower()
+                    ctype = (resp.headers.get("content-type") or "").lower()
+
+                    extracted = ""
+                    is_excel = low_name.endswith((".xlsx", ".xls", ".csv")) or "spreadsheet" in ctype or "excel" in ctype
+                    is_pdf = low_name.endswith(".pdf") or data[:5] == b"%PDF-" or "pdf" in ctype
+                    if is_excel:
+                        extracted = TenderDeepAnalyzerService.extract_text_from_excel_bytes(data, fname)
+                        if extracted:
+                            boq_texts.append(extracted)
+                    elif is_pdf:
+                        extracted = TenderDeepAnalyzerService.extract_text_from_pdf_bytes(
+                            data, enable_vision_ocr=enable_vision_ocr
+                        )
+                    if not extracted or not extracted.strip():
+                        continue
+
+                    seen_names.add(fname.lower().strip())
+                    documents_text.append(f"=== DOCUMENT: {fname} ===\n{extracted.strip()}")
+                    documents_meta.append({
+                        "name": fname,
+                        "title": "Linked BOQ / Schedule" if is_excel else "Linked GeM SoW / ATC Document",
+                        "category": "Uploaded BOQ / Excel" if is_excel else "Linked GeM Annexure",
+                        "size": f"{round(len(data) / 1024, 1)} KB",
+                        "url": entry["url"],
+                    })
+                except Exception:
+                    continue
+        finally:
+            if close_client:
+                await client.aclose()
+
+        return {
+            "documents_text": documents_text,
+            "boq_texts": boq_texts,
+            "documents_meta": documents_meta,
+        }
+
     @staticmethod
     async def extract_clauses_from_url(
         pdf_url: str,
         client: Optional[httpx.AsyncClient] = None,
         keyword: Optional[str] = None,
         tender_id: Optional[str] = None,
-        tender_title: Optional[str] = None
+        tender_title: Optional[str] = None,
+        fetch_linked_attachments: bool = False,
+        enable_vision_ocr: bool = False,
     ) -> Dict[str, Any]:
         """
         Downloads a tender notice PDF or parses an HTML tender detail page.
@@ -114,27 +269,35 @@ class PDFService:
                         result[k] = v
                 return result
 
-            # Parse PDF bytes
-            reader = PdfReader(io.BytesIO(response.content))
-            num_pages = len(reader.pages)
-            pages_text = []
+            # Parse PDF bytes (use shared PyMuPDF/pdfplumber + OCR extractor for scanned/mixed PDFs)
+            from backend.services.deep_analysis_service import TenderDeepAnalyzerService
 
-            for i in range(num_pages):
-                txt = reader.pages[i].extract_text() or ""
-                pages_text.append(txt)
+            extracted_full = TenderDeepAnalyzerService.extract_text_from_pdf_bytes(
+                response.content, enable_vision_ocr=enable_vision_ocr
+            )
+            if extracted_full and not extracted_full.startswith("Error extracting text from PDF:"):
+                pages_text = [extracted_full]
+                num_pages = max(1, extracted_full.count("--- [PAGE "))
+                full_text = extracted_full
+            else:
+                reader = PdfReader(io.BytesIO(response.content))
+                num_pages = len(reader.pages)
+                pages_text = [(reader.pages[i].extract_text() or "") for i in range(num_pages)]
+                full_text = "\n".join(pages_text)
 
-            full_text = "\n".join(pages_text)
             if not full_text.strip():
-                result["scope_summary"] = "PDF document contains scanned images without text layer."
+                result["scope_summary"] = "PDF document contains scanned images without readable text."
                 return result
 
-            # Clean readable text for user inspection in UI drawer (filter out Devanagari noise & control chars across all pages)
+            # Clean readable text for user inspection in UI drawer
             page_blocks = []
             for i, p in enumerate(pages_text):
                 clean_p = re.sub(r'[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]', '', p.strip())
-                clean_p = re.sub(r'[\u0900-\u097F]+', '', clean_p)
                 if clean_p.strip():
-                    page_blocks.append(f"\n--- [PAGE {i+1} OF {num_pages}] ---\n" + clean_p.strip())
+                    if len(pages_text) == 1 and "--- [PAGE " in clean_p:
+                        page_blocks.append(clean_p.strip())
+                    else:
+                        page_blocks.append(f"\n--- [PAGE {i+1} OF {num_pages}] ---\n" + clean_p.strip())
 
             clean_t = "\n\n".join(page_blocks)
             clean_t = re.sub(r'Turnover\s+of\s+the\s+bidder\s*\(For\s+the\s+last\s+3:?\s*Financial\s+Years\)', 'Turnover of the bidder (For 3 Years)', clean_t, flags=re.I)
@@ -193,7 +356,20 @@ class PDFService:
                 idx += 1
 
             # Store the complete multi-page document text layer across all pages
-            result["extracted_pdf_text"] = "\n".join(formatted_lines)
+            base_doc_text = "\n".join(formatted_lines)
+            if fetch_linked_attachments:
+                linked = await PDFService.fetch_linked_attachments(
+                    response.content,
+                    client=client,
+                    enable_vision_ocr=enable_vision_ocr,
+                )
+                if linked.get("documents_text"):
+                    base_doc_text = base_doc_text + "\n\n" + "\n\n".join(linked["documents_text"])
+                if linked.get("documents_meta"):
+                    result["linked_documents"] = linked["documents_meta"]
+                if linked.get("boq_texts"):
+                    result["linked_boq_text"] = "\n\n".join(linked["boq_texts"])
+            result["extracted_pdf_text"] = base_doc_text
 
             # 1. EMD Amount & Exemption Parsing (Schedule-wise & general)
             emd_schedules = re.findall(r"Schedule\s+(\d+)[\s\S]*?EMD\s+Amount\s*(?:\(In\s*INR\))?\s*[:\-]?\s*([0-9]+)", full_text, re.I)

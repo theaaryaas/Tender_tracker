@@ -53,6 +53,7 @@ export const TenderAnalysisPage = () => {
   const [selectedCategory, setSelectedCategory] = useState('ALL');
   const [showBoqTable, setShowBoqTable] = useState(true);
   const [showChecklist, setShowChecklist] = useState(true);
+  const [checklistFilter, setChecklistFilter] = useState('ALL');
   const [checkedItems, setCheckedItems] = useState({});
   const [showUploadModal, setShowUploadModal] = useState(false);
   const [pasteText, setPasteText] = useState('');
@@ -203,7 +204,16 @@ export const TenderAnalysisPage = () => {
   const criteria = analysis?.criteria_checks || {};
   const sixPillars = analysis?.six_pillars || {};
   const stats = analysis?.core_stats || {};
+  const llmInsights = analysis?.llm_insights || {};
+  const analysisEngine = analysis?.analysis_engine || 'deterministic';
   const checklist = analysis?.mandatory_documents_checklist || [];
+  const collectItemsCount = checklist.filter((c) => (c.prep_category || (c.cover || '').startsWith('Collect') ? 'Collect' : 'Prepare') === 'Collect').length;
+  const prepareItemsCount = checklist.length - collectItemsCount;
+  const filteredChecklist = checklist.filter((c) => {
+    if (checklistFilter === 'ALL') return true;
+    const cat = c.prep_category || ((c.cover || '').startsWith('Collect') ? 'Collect' : 'Prepare');
+    return cat === checklistFilter;
+  });
   const boqList = analysis?.boq_items || [];
   const deliverables = analysis?.deliverables_summary || criteria.hardware_scope?.deliverables_summary || {};
   const categoryBreakdown = deliverables.category_breakdown || {};
@@ -401,10 +411,17 @@ export const TenderAnalysisPage = () => {
                   <span className="text-xs font-bold text-[#4B3E60]">
                     Compliance Score: <b>{verdict.score || 70}%</b>
                   </span>
+                  <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${
+                    analysisEngine.startsWith('hybrid_ollama')
+                      ? 'bg-purple-50 text-[#6B46C1] border-purple-200'
+                      : 'bg-white/80 text-[#6B5E82] border-[#E2DEEC]'
+                  }`}>
+                    {analysisEngine.startsWith('hybrid_ollama') ? `AI: ${analysisEngine}` : 'Rule Engine'}
+                  </span>
                 </div>
 
                 <p className="text-sm sm:text-base font-semibold text-[#1E182B] leading-relaxed">
-                  {verdict.summary}
+                  {verdict.llm_summary || verdict.summary}
                 </p>
 
                 {/* Key Alerts */}
@@ -459,9 +476,9 @@ export const TenderAnalysisPage = () => {
 
             <div className="p-3.5 rounded-xl bg-white border border-[#E2DEEC] shadow-2xs space-y-1">
               <span className="text-[11px] text-[#8C82A0] font-semibold flex items-center gap-1">
-                <FileText className="w-3 h-3 text-[#6B46C1]" /> Tender Fee
+                <FileText className="w-3 h-3 text-[#6B46C1]" /> ePBG / Security
               </span>
-              <p className="text-sm font-bold text-[#1E182B] truncate">{stats.tender_fee || 'Nil / Exempt'}</p>
+              <p className="text-sm font-bold text-[#1E182B] truncate">{stats.epbg_summary || stats.tender_fee || 'Nil / Exempt'}</p>
             </div>
 
             <div className="p-3.5 rounded-xl bg-white border border-[#E2DEEC] shadow-2xs space-y-1">
@@ -478,6 +495,66 @@ export const TenderAnalysisPage = () => {
               <p className="text-xs sm:text-sm font-bold text-[#1E182B] truncate">{stats.opening_date || 'Check Portal'}</p>
             </div>
           </div>
+
+          {/* Site Visit, Pre-Bid & GeM vs SoW Conflict Strip */}
+          {(stats.site_visit_required || stats.pre_bid_mandatory || stats.pre_bid_date || llmInsights.site_visit?.required || llmInsights.pre_bid_meeting?.mandatory || (stats.conflicts?.length > 0) || (llmInsights.conflicts_and_traps?.length > 0)) && (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+              {(stats.site_visit_required || llmInsights.site_visit?.required || stats.pre_bid_mandatory || llmInsights.pre_bid_meeting?.mandatory || stats.pre_bid_date) && (() => {
+                const isMandatoryGate = Boolean(
+                  stats.site_visit_required ||
+                  llmInsights.site_visit?.required ||
+                  stats.pre_bid_mandatory ||
+                  llmInsights.pre_bid_meeting?.mandatory
+                );
+                return (
+                  <div className={`p-4 rounded-2xl border space-y-2 ${
+                    isMandatoryGate
+                      ? 'bg-rose-50/70 border-rose-200 text-rose-950'
+                      : 'bg-slate-50/80 border-slate-200 text-slate-800'
+                  }`}>
+                    <div className={`flex items-center gap-2 font-bold text-xs ${
+                      isMandatoryGate ? 'text-rose-900' : 'text-slate-900'
+                    }`}>
+                      <AlertTriangle className={`w-4 h-4 shrink-0 ${isMandatoryGate ? 'text-rose-600' : 'text-slate-500'}`} />
+                      <span>{isMandatoryGate ? 'Pre-Bid Attendance / Site Inspection Gates' : 'Optional Pre-Bid / Site Visit Window (Not Mandatory)'}</span>
+                    </div>
+                    {(stats.site_visit_required || llmInsights.site_visit?.required) && (
+                      <p className="text-xs">
+                        <b>Site Visit Mandatory{(llmInsights.site_visit?.venue || stats.site_visit_venue || stats.consignee_address) ? ` (${llmInsights.site_visit?.venue || stats.site_visit_venue || stats.consignee_address})` : ''}:</b>{' '}
+                        {llmInsights.site_visit?.details || (stats.site_visit_proof_required ? 'On-site inspection required before bidding with signed & stamped proof uploaded on portal.' : 'Physical site inspection required prior to bidding.')}
+                      </p>
+                    )}
+                    {(stats.pre_bid_mandatory || llmInsights.pre_bid_meeting?.mandatory) ? (
+                      <p className="text-xs">
+                        <b>Pre-Bid Meeting Mandatory{(llmInsights.pre_bid_meeting?.date || stats.pre_bid_date) ? ` (${llmInsights.pre_bid_meeting?.date || stats.pre_bid_date})` : ''}:</b>{' '}
+                        {(llmInsights.pre_bid_meeting?.venue || stats.pre_bid_venue) ? `Venue: ${llmInsights.pre_bid_meeting?.venue || stats.pre_bid_venue}. ` : ''}
+                        {llmInsights.pre_bid_meeting?.details || 'Bidder attendance required at scheduled pre-bid meeting.'}
+                      </p>
+                    ) : stats.pre_bid_date && (
+                      <p className="text-xs">
+                        <b>Scheduled Slot ({stats.pre_bid_date}):</b>{' '}
+                        {stats.pre_bid_venue || stats.consignee_address || 'Verify location in Bid PDF.'}
+                      </p>
+                    )}
+                  </div>
+                );
+              })()}
+
+              {((stats.conflicts?.length > 0) || (llmInsights.conflicts_and_traps?.length > 0)) && (
+                <div className="p-4 rounded-2xl bg-amber-50/80 border border-amber-200 space-y-1.5">
+                  <div className="flex items-center gap-2 font-bold text-xs text-amber-900">
+                    <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+                    <span>GeM vs. SoW Conflicts &amp; Special Traps</span>
+                  </div>
+                  {[...(stats.conflicts || []), ...(llmInsights.conflicts_and_traps || [])]
+                    .filter((item, idx, arr) => arr.indexOf(item) === idx)
+                    .map((c, idx) => (
+                      <p key={idx} className="text-xs text-amber-950">• {c}</p>
+                    ))}
+                </div>
+              )}
+            </div>
+          )}
 
           {/* ========================================================= */}
           {/* SCOPE OF WORK & TENDER DELIVERABLES (WHAT NEEDS TO BE DELIVERED) */}
@@ -625,10 +702,10 @@ export const TenderAnalysisPage = () => {
                         <thead className="bg-[#FAF9FD] text-[#4B3E60] uppercase text-[10px] tracking-wider border-b border-[#E2DEEC] sticky top-0 z-10 bg-white">
                           <tr>
                             <th className="py-2.5 px-3.5 w-16">Item #</th>
-                            <th className="py-2.5 px-3.5">Equipment Deliverable &amp; Technical Specifications</th>
-                            <th className="py-2.5 px-3.5 w-48">Approved Make / Brand</th>
+                            <th className="py-2.5 px-3.5">Deliverable &amp; Technical Specifications</th>
+                            <th className="py-2.5 px-3.5 w-48">Approved Make / Platform</th>
                             <th className="py-2.5 px-3.5 w-40">Category</th>
-                            <th className="py-2.5 px-3.5 w-24 text-right">Quantity</th>
+                            <th className="py-2.5 px-3.5 w-24 text-right">Qty / Scope</th>
                             <th className="py-2.5 px-3.5 w-20">Unit</th>
                           </tr>
                         </thead>
@@ -670,6 +747,21 @@ export const TenderAnalysisPage = () => {
                           ))}
                         </tbody>
                       </table>
+                    </div>
+                  </div>
+                ) : deliverables.equipment_highlights?.length > 0 ? (
+                  <div className="space-y-2.5">
+                    <div className="flex items-center justify-between text-xs text-[#4B3E60]">
+                      <span className="font-bold">Key Scope &amp; Deliverables Breakdown</span>
+                      <span className="text-[11px] text-[#8C82A0]">Extracted from SoW / Technical Requirements</span>
+                    </div>
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                      {deliverables.equipment_highlights.map((hl, idx) => (
+                        <div key={idx} className="p-2.5 rounded-xl bg-[#FAF9FD] border border-[#E2DEEC] text-xs text-[#1E182B] flex items-start space-x-2">
+                          <span className="font-mono font-bold text-[#6B46C1] shrink-0">{String(idx + 1).padStart(2, '0')}.</span>
+                          <span className="leading-relaxed">{hl}</span>
+                        </div>
+                      ))}
                     </div>
                   </div>
                 ) : (
@@ -828,7 +920,7 @@ export const TenderAnalysisPage = () => {
                 )}
               </div>
 
-              {/* PILLAR 2: Legal Constitution & Gumasta Applicability */}
+              {/* PILLAR 2: Legal Constitution & Local Office Mandate */}
               <div className={`p-5 sm:p-6 bg-white rounded-2xl border shadow-xs space-y-4 ${
                 legalPillar.gumasta_mandate_scope === 'MUNICIPAL_ALL_BIDDERS'
                   ? 'border-rose-300 ring-2 ring-rose-100'
@@ -840,7 +932,7 @@ export const TenderAnalysisPage = () => {
                       <Scale className="w-4 h-4 text-blue-600" />
                     </div>
                     <h3 className="font-bold text-sm sm:text-base text-[#1E182B]">
-                      2. Legal Constitution &amp; Gumasta Applicability
+                      2. Legal Constitution &amp; Local Office Mandate
                     </h3>
                   </div>
                   <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${
@@ -852,7 +944,7 @@ export const TenderAnalysisPage = () => {
                   </span>
                 </div>
 
-                {/* Prominent Gumasta Reassurance Banner */}
+                {/* Local Office / Registration Banner */}
                 <div className={`p-3.5 rounded-xl border text-xs space-y-2 ${
                   legalPillar.gumasta_mandate_scope === 'SOLE_PROPRIETORSHIP_ONLY'
                     ? 'bg-emerald-50/70 border-emerald-300 text-emerald-950'
@@ -862,15 +954,17 @@ export const TenderAnalysisPage = () => {
                 }`}>
                   <div className="flex items-center justify-between font-bold">
                     <span className="flex items-center gap-1.5">
-                      {legalPillar.pvt_ltd_eligible_without_gumasta ? (
+                      {legalPillar.gumasta_mandate_scope !== 'MUNICIPAL_ALL_BIDDERS' ? (
                         <CheckCircle2 className="w-4 h-4 text-emerald-600" />
                       ) : (
                         <AlertTriangle className="w-4 h-4 text-rose-600" />
                       )}
-                      <span>Gumasta Applicability:</span>
+                      <span>{legalPillar.gumasta_mandate_scope === 'MUNICIPAL_ALL_BIDDERS' ? 'Local Office Mandate:' : 'Registration / Gumasta:'}</span>
                     </span>
-                    <span className={legalPillar.pvt_ltd_eligible_without_gumasta ? 'text-emerald-800' : 'text-rose-700'}>
-                      {legalPillar.pvt_ltd_eligible_without_gumasta ? '✓ Not Required for Pvt Ltd / LLP' : '⚠️ Strict Municipal Mandate'}
+                    <span className={legalPillar.gumasta_mandate_scope !== 'MUNICIPAL_ALL_BIDDERS' ? 'text-emerald-800' : 'text-rose-700'}>
+                      {legalPillar.gumasta_mandate_scope === 'MUNICIPAL_ALL_BIDDERS'
+                        ? `⚠️ ${criteria.local_office?.jurisdiction || 'Local Office'}${criteria.local_office?.gumasta_required ? ' (Trade/Gumasta)' : ''}`
+                        : '✓ Pan-India Eligible (Pvt Ltd / LLP)'}
                     </span>
                   </div>
 
@@ -882,13 +976,13 @@ export const TenderAnalysisPage = () => {
                 {/* Constitution Details */}
                 <div className="space-y-1.5 text-xs text-[#584E6B]">
                   <div className="flex items-center justify-between p-2 rounded-lg bg-[#FAF9FD] border border-[#E2DEEC]">
-                    <span className="font-semibold text-[#1E182B]">Presence Requirement:</span>
-                    <span>{legalPillar.presence_requirement || '> 5 Years in India (CA Cert with UDIN)'}</span>
+                    <span className="font-semibold text-[#1E182B]">Office / Presence Requirement:</span>
+                    <span className="text-right font-medium">{criteria.local_office?.is_local_mandatory ? criteria.local_office.jurisdiction : (legalPillar.presence_requirement || 'Pan-India')}</span>
                   </div>
 
                   <div className="flex items-center justify-between p-2 rounded-lg bg-[#FAF9FD] border border-[#E2DEEC]">
                     <span className="font-semibold text-[#1E182B]">Consortium / JV Policy:</span>
-                    <span className="font-bold text-[#6B46C1]">{legalPillar.consortium_status || 'Sole Prime Bidder Only'}</span>
+                    <span className="font-bold text-[#6B46C1]">{legalPillar.consortium_status || 'Standard Bidder'}</span>
                   </div>
                 </div>
               </div>
@@ -936,7 +1030,9 @@ export const TenderAnalysisPage = () => {
                 <div className="p-2.5 rounded-xl bg-[#FAF9FD] border border-[#E2DEEC] text-xs space-y-1">
                   <div className="flex items-center justify-between font-bold text-[#1E182B]">
                     <span>Net Worth Mandate:</span>
-                    <span className="text-emerald-700">Positive Net Worth Required</span>
+                    <span className={financePillar.net_worth?.required ? 'text-amber-700' : 'text-emerald-700'}>
+                      {financePillar.net_worth?.mandate || 'Standard Audited Accounts'}
+                    </span>
                   </div>
                   <p className="text-[11px] text-[#584E6B]">
                     {financePillar.net_worth?.description}
@@ -979,13 +1075,15 @@ export const TenderAnalysisPage = () => {
                 <div className="p-2.5 rounded-xl bg-[#FAF9FD] border border-[#E2DEEC] text-xs space-y-1">
                   <span className="font-semibold text-[#1E182B]">Eligible Clients &amp; Submission:</span>
                   <p className="text-[11px] text-[#584E6B] leading-relaxed">
-                    {expPillar.eligible_clients} Max 10 projects listed in order of preference (Annexure-14 &amp; 15).
+                    {expPillar.eligible_clients}
+                    {expPillar.submission_formats?.length > 0 ? ` • Proof: ${expPillar.submission_formats[0]}` : ''}
                   </p>
                 </div>
 
                 {/* Exclusions Notice */}
                 <div className="text-[11px] text-[#6B5E82] bg-amber-50/50 p-2.5 rounded-xl border border-amber-200/60">
-                  <b>Excluded from Value:</b> Hardware supply, commercial license reseller sales, and data entry staff are strictly excluded from eligible IT project value.
+                  <b>Qualification Notes / Exclusions:</b>{' '}
+                  {expPillar.exclusions?.details || 'Verify completion certificate and ongoing-project rules in ATC/SoW.'}
                 </div>
               </div>
 
@@ -1091,22 +1189,22 @@ export const TenderAnalysisPage = () => {
                     />
                   </div>
                   <p className="text-[11px] text-[#584E6B]">
-                    Cover 1 (Technical &amp; Fee Submission) + Cover 2 (Item Rate BOQ in Excel template).
+                    Split across external documents to collect and self-declarations/forms to prepare for bid submission.
                   </p>
                 </div>
 
                 <div className="space-y-1.5 text-xs text-[#584E6B]">
                   <div className="p-2 rounded-lg bg-[#FAF9FD] border border-[#E2DEEC] flex items-center justify-between">
-                    <span className="font-semibold text-[#1E182B]">Power of Attorney (Annexure-4):</span>
-                    <span>₹500 Non-Judicial Stamp Paper</span>
+                    <span className="font-semibold text-[#1E182B]">To Collect (External / OEM / Bank):</span>
+                    <span className="font-bold text-amber-700">{collectItemsCount} Documents</span>
                   </div>
                   <div className="p-2 rounded-lg bg-[#FAF9FD] border border-[#E2DEEC] flex items-center justify-between">
-                    <span className="font-semibold text-[#1E182B]">RTPP Act Declaration (Annexure-7):</span>
-                    <span>₹100 Non-Judicial Stamp Paper</span>
+                    <span className="font-semibold text-[#1E182B]">To Prepare (Letterhead / Forms):</span>
+                    <span className="font-bold text-[#6B46C1]">{prepareItemsCount} Documents</span>
                   </div>
                   <div className="p-2 rounded-lg bg-[#FAF9FD] border border-[#E2DEEC] flex items-center justify-between">
-                    <span className="font-semibold text-[#1E182B]">Cover 2 Financial Bid:</span>
-                    <span>Original BoQ1/BoQ2 Excel file</span>
+                    <span className="font-semibold text-[#1E182B]">Performance Security (ePBG):</span>
+                    <span className="font-medium">{stats.epbg_summary || 'Check Bid Doc'}</span>
                   </div>
                 </div>
               </div>
@@ -1136,18 +1234,39 @@ export const TenderAnalysisPage = () => {
                     </p>
                   </div>
                 </div>
-                <div className="flex items-center space-x-3">
+                <div className="flex items-center space-x-2 flex-wrap gap-y-1" onClick={(e) => e.stopPropagation()}>
+                  {['ALL', 'Collect', 'Prepare'].map((tab) => (
+                    <button
+                      key={tab}
+                      type="button"
+                      onClick={() => setChecklistFilter(tab)}
+                      className={`text-[11px] font-bold px-2.5 py-1 rounded-lg border transition cursor-pointer ${
+                        checklistFilter === tab
+                          ? 'bg-[#6B46C1] text-white border-[#6B46C1]'
+                          : 'bg-white text-[#584E6B] border-[#E2DEEC] hover:bg-purple-50'
+                      }`}
+                    >
+                      {tab === 'ALL' ? `All (${checklist.length})` : tab === 'Collect' ? `To Collect (${collectItemsCount})` : `To Prepare (${prepareItemsCount})`}
+                    </button>
+                  ))}
                   <span className="text-xs font-bold text-[#6B46C1] bg-purple-50 px-2.5 py-1 rounded-lg border border-purple-200">
                     {checkedCount} / {checklist.length} Completed
                   </span>
-                  {showChecklist ? <ChevronUp className="w-4 h-4 text-[#8C82A0]" /> : <ChevronDown className="w-4 h-4 text-[#8C82A0]" />}
+                  <button
+                    type="button"
+                    onClick={() => setShowChecklist(!showChecklist)}
+                    className="p-1 text-[#8C82A0] hover:text-[#1E182B]"
+                  >
+                    {showChecklist ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+                  </button>
                 </div>
               </div>
 
               {showChecklist && (
                 <div className="divide-y divide-[#F0EDF6]">
-                  {checklist.map((item, idx) => {
+                  {filteredChecklist.map((item, idx) => {
                     const isChecked = Boolean(checkedItems[item.item_no]);
+                    const prepCat = item.prep_category || ((item.cover || '').startsWith('Collect') ? 'Collect' : 'Prepare');
                     return (
                       <div
                         key={idx}
@@ -1167,13 +1286,22 @@ export const TenderAnalysisPage = () => {
                             <span className={`text-xs font-bold ${isChecked ? 'line-through text-[#8C82A0]' : 'text-[#1E182B]'}`}>
                               #{item.item_no} — {item.document_name}
                             </span>
-                            <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${
-                              item.requirement_type.includes('MANDATORY')
-                                ? 'bg-rose-50 text-rose-700 border-rose-200'
-                                : 'bg-amber-50 text-amber-700 border-amber-200'
-                            }`}>
-                              {item.requirement_type}
-                            </span>
+                            <div className="flex items-center gap-1.5">
+                              <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${
+                                prepCat === 'Collect'
+                                  ? 'bg-amber-50 text-amber-800 border-amber-200'
+                                  : 'bg-purple-50 text-[#6B46C1] border-purple-200'
+                              }`}>
+                                {prepCat === 'Collect' ? 'To Collect' : 'To Prepare'}
+                              </span>
+                              <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${
+                                item.requirement_type.includes('MANDATORY')
+                                  ? 'bg-rose-50 text-rose-700 border-rose-200'
+                                  : 'bg-amber-50 text-amber-700 border-amber-200'
+                              }`}>
+                                {item.requirement_type}
+                              </span>
+                            </div>
                           </div>
                           <p className="text-[11px] text-[#584E6B] mt-0.5">
                             {item.details}
