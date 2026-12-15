@@ -28,6 +28,10 @@ try:
     from chatbot.routes import router as chatbot_router
 except ImportError:
     chatbot_router = None
+try:
+    from target_company.routes import router as target_company_router
+except ImportError:
+    target_company_router = None
 from backend.seed_data import seed_database
 
 from pathlib import Path
@@ -59,6 +63,8 @@ def run_migrations():
             conn.execute(text("ALTER TABLE crm_records ALTER COLUMN client_email TYPE VARCHAR(255);"))
             conn.execute(text("ALTER TABLE crm_records ALTER COLUMN client_name TYPE VARCHAR(255);"))
             conn.execute(text("ALTER TABLE crm_records ALTER COLUMN client_designation TYPE VARCHAR(255);"))
+            conn.execute(text("ALTER TABLE target_companies ADD COLUMN IF NOT EXISTS sector VARCHAR(40);"))
+            conn.execute(text("ALTER TABLE target_companies ADD COLUMN IF NOT EXISTS score_breakdown JSON;"))
     except Exception as e:
         print(f"Defensive schema check note: {e}")
 
@@ -171,6 +177,8 @@ app.include_router(audit_router, prefix=settings.API_V1_STR)
 app.include_router(contacts_router, prefix=settings.API_V1_STR)
 if chatbot_router:
     app.include_router(chatbot_router, prefix=settings.API_V1_STR)
+if target_company_router:
+    app.include_router(target_company_router, prefix=settings.API_V1_STR)
 
 @app.get("/health", tags=["System"])
 def health_check():

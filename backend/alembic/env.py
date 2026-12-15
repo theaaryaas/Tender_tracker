@@ -19,6 +19,10 @@ from backend.models.tender import Tender
 from backend.models.setting import Setting
 from backend.models.sync_log import SyncLog
 from backend.models.user import User
+try:
+    from target_company.models import TargetCompany, CompanyPerson, TargetCompanyRun  # noqa: F401
+except ImportError:
+    pass
 
 config = context.config
 

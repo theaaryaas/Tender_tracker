@@ -179,4 +179,21 @@ export const exportApi = {
   },
 };
 
+export const targetCompanyApi = {
+  getPresets: () => api.get('/target-companies/presets'),
+  getStatus: () => api.get('/target-companies/status'),
+  discover: (data) => api.post('/target-companies/discover', data),
+  stopScan: () => api.post('/target-companies/stop'),
+  analyzePending: (data = {}) => api.post('/target-companies/analyze-pending', data),
+  getCompanies: (params) => api.get('/target-companies', { params }),
+  getCompany: (id) => api.get(`/target-companies/${id}`),
+  analyzeCompany: (id, data = {}) => api.post(`/target-companies/${id}/analyze`, data),
+  draftEmail: (id, data = {}) => api.post(`/target-companies/${id}/draft-email`, data),
+  updateCompany: (id, data) => api.patch(`/target-companies/${id}`, data),
+  addPerson: (id, data) => api.post(`/target-companies/${id}/people`, data),
+  pushToCrm: (id, data = {}) => api.post(`/target-companies/${id}/push-to-crm`, data),
+  deleteCompany: (id) => api.delete(`/target-companies/${id}`),
+  exportCsv: (params = {}) => api.get('/target-companies/export/csv', { params, responseType: 'blob' }),
+};
+
 export default api;

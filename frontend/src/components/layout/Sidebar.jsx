@@ -12,6 +12,7 @@ import {
   FileText,
   FileCheck,
   Mail,
+  Crosshair,
   X 
 } from 'lucide-react';
 
@@ -180,6 +181,7 @@ export const Sidebar = () => {
     { id: 'tenders', label: 'All Tenders', icon: ListFilter, badge: stats?.total_tenders || 351 },
     { id: 'analysis', label: 'Eligibility Check', icon: FileCheck },
     { id: 'contacts', label: 'Company Emails', icon: Mail },
+    { id: 'target_company', label: 'Target Company', icon: Crosshair },
     { id: 'crm', label: 'Bidding CRM', icon: Flame },
     { id: 'kanban', label: 'Bid Pipeline', icon: Kanban },
     ...(canManageUsers ? [{ id: 'users', label: 'User Rights', icon: Users }] : []),

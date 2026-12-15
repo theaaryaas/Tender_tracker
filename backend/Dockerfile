@@ -15,6 +15,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY backend /app/backend
 COPY chatbot /app/chatbot
+COPY target_company /app/target_company
 WORKDIR /app
 
 EXPOSE 8000

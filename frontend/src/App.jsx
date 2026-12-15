@@ -12,6 +12,7 @@ import { BiddingCRMView } from './features/crm/BiddingCRMView';
 import { UserManagementView } from './features/admin/UserManagementView';
 import { AuditTrailView } from './features/audit/AuditTrailView';
 import { CompanyContactsView } from './features/contacts/CompanyContactsView';
+import { TargetCompanyView } from './features/target_company/TargetCompanyView';
 import { TenderAnalysisPage } from './features/analysis/TenderAnalysisPage';
 import { AuthView } from './features/auth/AuthView';
 import { TenderDrawer } from './features/tenders/TenderDrawer';
@@ -88,6 +89,7 @@ export const App = () => {
             {currentTab === 'tenders' && <AllTendersView />}
             {currentTab === 'analysis' && <TenderAnalysisPage />}
             {currentTab === 'contacts' && <CompanyContactsView />}
+            {currentTab === 'target_company' && <TargetCompanyView />}
             {currentTab === 'crm' && <BiddingCRMView />}
             {currentTab === 'kanban' && <BidPipelineView />}
             {currentTab === 'sync' && <SyncCenterView />}

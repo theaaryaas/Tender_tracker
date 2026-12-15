@@ -16,7 +16,7 @@ try:
 except ImportError:
     dns = None
 
-EMAIL_PATTERN = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,7}\b")
+EMAIL_PATTERN = re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,7}\b")
 OBFUSCATED_EMAIL_PATTERN = re.compile(
     r"\b([A-Za-z0-9._%+-]+)\s*(?:\[at\]|\(at\)|\sat\s)\s*([A-Za-z0-9.-]+)\s*(?:\[dot\]|\(dot\)|\sdot\s)\s*([A-Za-z]{2,7})\b",
     re.IGNORECASE,
@@ -233,7 +233,9 @@ class EmailFinderService:
                 resp = await client.get(url)
                 if resp.status_code != 200:
                     return found
-                for em in cls.extract_emails_from_text(resp.text):
+                soup = BeautifulSoup(resp.text, "html.parser")
+                visible_text = soup.get_text(" ", strip=True)
+                for em in cls.extract_emails_from_text(visible_text):
                     if em.endswith("@" + domain):
                         found.append({"email": em, "source_url": url})
         except Exception:

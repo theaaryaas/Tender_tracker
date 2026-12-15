@@ -96,6 +96,18 @@ def test_email_and_people_extraction_and_pattern_inference():
     extracted = EmailFinderService.extract_emails_from_text(soup.get_text(" ", strip=True))
     assert "sales@acmesystems.in" in extracted
 
+    # Ensure URL-encoded query strings like %22@domain in Bing HTML never become 22@domain
+    bogus_bing = 'href="https://www.bing.com/search?q=%22%40acmesystems.in%22" %22@acmesystems.in'
+    assert EmailFinderService.extract_emails_from_text(bogus_bing) == []
+
+    # Ensure Private companies are never tagged as Government / PSU Buyer
+    assert OllamaAnalyzer._normalize_buyer_type(
+        "Government / PSU Buyer", "translineindia.com", "Transline Technologies", "Smart city system integrator"
+    ) == "System Integrator / EPC"
+    assert OllamaAnalyzer._normalize_buyer_type(
+        "Government / PSU Buyer", "mumbaipolice.gov.in", "Mumbai Police", "City police surveillance"
+    ) == "Government / PSU Buyer"
+
     pattern = EmailFinderService.infer_email_pattern("acmesystems.in", ["rahul.sharma@acmesystems.in"])
     assert pattern == "first.last"
     assert EmailFinderService.build_inferred_email("Priya Nair", "acmesystems.in", pattern) == "priya.nair@acmesystems.in"

@@ -32,8 +32,11 @@ services:
       - tender_data:/app/data
       - ./backend:/app/backend
       - ./chatbot:/app/chatbot
+      - ./target_company:/app/target_company
     env_file:
       - .env
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     depends_on:
       postgres:
         condition: service_healthy

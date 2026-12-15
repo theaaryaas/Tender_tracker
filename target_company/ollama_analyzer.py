@@ -4,6 +4,7 @@ from typing import Dict, Any, List, Optional
 import httpx
 
 from backend.core.config import settings
+from target_company.discovery_service import infer_sector
 from target_company.presets import load_bitvivid_profile
 from target_company.schemas import OllamaStatus
 
@@ -218,8 +219,16 @@ class OllamaAnalyzer:
         if not excerpt:
             raise ValueError("No website content available to analyze.")
 
+        is_govt = infer_sector(domain, company_name) == "Government / PSU"
+        sector_hint = (
+            "Government / PSU organization (must classify buyer_type as 'Government / PSU Buyer')"
+            if is_govt
+            else "Private company (must NOT classify as 'Government / PSU Buyer'; pick System Integrator / EPC, Direct Enterprise Buyer, Channel Partner, or Other)"
+        )
+
         user_prompt = (
             f"Target Company: {company_name} ({domain})\n"
+            f"Organization Sector: {sector_hint}\n"
             f"Sales Campaign Product Focus: {product_focus}\n\n"
             f"Crawled Website Content:\n{excerpt}"
         )
@@ -272,9 +281,16 @@ class OllamaAnalyzer:
         if not isinstance(matched, list):
             matched = [str(matched)]
 
+        buyer_type = cls._normalize_buyer_type(
+            raw_buyer_type=parsed.get("buyer_type"),
+            domain=domain,
+            company_name=company_name,
+            website_text=website_text,
+        )
+
         return {
             "is_relevant": bool(parsed.get("is_relevant", False)),
-            "buyer_type": str(parsed.get("buyer_type") or "Other")[:80],
+            "buyer_type": buyer_type[:80],
             "fit_score": score,
             "score_breakdown": breakdown,
             "matched_products": [str(x) for x in matched[:8]],
@@ -284,6 +300,30 @@ class OllamaAnalyzer:
             "pitch_angle": str(parsed.get("pitch_angle") or "").strip(),
             "ollama_model_used": chosen_model,
         }
+
+    @staticmethod
+    def _normalize_buyer_type(
+        raw_buyer_type: Optional[str],
+        domain: str,
+        company_name: str,
+        website_text: str,
+    ) -> str:
+        """Prevents small models from defaulting Private companies to 'Government / PSU Buyer'."""
+        bt = str(raw_buyer_type or "Other").strip()
+        is_govt = infer_sector(domain, company_name) == "Government / PSU"
+        if is_govt:
+            if bt == "Other" or "government" in bt.lower() or "psu" in bt.lower():
+                return "Government / PSU Buyer"
+            return bt
+
+        if "government" in bt.lower() or "psu" in bt.lower():
+            low = (website_text or "").lower()
+            if any(k in low for k in ("system integrator", "epc", "turnkey", "iccc", "smart city")):
+                return "System Integrator / EPC"
+            if any(k in low for k in ("oem", "distributor", "reseller", "hardware", "camera manufacturer")):
+                return "Channel Partner"
+            return "Direct Enterprise Buyer"
+        return bt
 
     @classmethod
     async def draft_cold_email(

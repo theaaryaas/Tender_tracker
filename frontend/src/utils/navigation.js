@@ -15,6 +15,7 @@ export const TAB_ROUTES = {
   users: '/users',
   audit: '/audit',
   contacts: '/contacts',
+  target_company: '/target-company',
   settings: '/settings',
 };
 
@@ -39,6 +40,9 @@ export const ROUTE_ALIASES = {
   '/contacts': 'contacts',
   '/companies': 'contacts',
   '/company-contacts': 'contacts',
+  '/target-company': 'target_company',
+  '/target-companies': 'target_company',
+  '/prospecting': 'target_company',
   '/settings': 'settings',
 };
 
