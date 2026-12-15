@@ -1,0 +1,17 @@
+# Isolated Ollama service strictly for target_company/ AI fit analysis.
+# Run from target_company/:
+#   docker compose -f docker-compose.ollama.yml up -d
+#   docker exec -it bitvivid-target-company-ollama ollama pull qwen2.5:7b
+
+services:
+  ollama:
+    image: ollama/ollama:latest
+    container_name: bitvivid-target-company-ollama
+    restart: unless-stopped
+    ports:
+      - "11434:11434"
+    volumes:
+      - target_company_ollama_models:/root/.ollama
+
+volumes:
+  target_company_ollama_models:
